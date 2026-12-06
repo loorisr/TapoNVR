@@ -27,13 +27,13 @@ RUN --mount=type=cache,target=/go/pkg/mod \
 # ---------- go2rtc fetch stage (isolated so curl doesn't bloat final image) ----------
 # Download only (no target-arch code runs here), so it also uses the native
 # build platform; the target architecture is selected via TARGETARCH below.
-FROM --platform=$BUILDPLATFORM alpine:3.24 AS go2rtc-fetch
+FROM --platform=$BUILDPLATFORM alpine:3.25 AS go2rtc-fetch
 # Pinned by default for reproducible builds; override with
 # --build-arg GO2RTC_VERSION=vX.Y.Z to bump. "latest" is still accepted but
 # non-reproducible and skips verification unless GO2RTC_SHA256 is set.
 # NOTE: every go2rtc release before v1.9 was deleted upstream, so its download
 # URLs now 404 — the pin must stay on an existing release tag.
-ARG GO2RTC_VERSION=v1.9.15
+ARG GO2RTC_VERSION=v1.10.0
 # Per-architecture integrity pins for GO2RTC_VERSION. A single GO2RTC_SHA256
 # cannot work multi-arch: each CPU downloads a different artifact. Pass
 # GO2RTC_SHA256 to override the default pin when bumping GO2RTC_VERSION
@@ -53,10 +53,10 @@ ARG TARGETVARIANT
 RUN apk add --no-cache curl file \
     && arch="${TARGETARCH}${TARGETVARIANT}" \
     && case "$arch" in \
-         amd64) art=go2rtc_linux_amd64; expect=20b46c6910734cb05ecefb234066f36868ff19b42ba1418a7a32e13a3e035712 ;; \
-         arm64) art=go2rtc_linux_arm64; expect=af416f22b21a24ab83b8d78642190b4932ae695b4e386853f11d1b0319781763 ;; \
-         armv7) art=go2rtc_linux_arm;   expect=cbffe4075a004e2015fd9d7e324800ab7968b52f49e9ce803361879d5e246028 ;; \
-         armv6) art=go2rtc_linux_armv6; expect=7dc73f47548fbe472fb6e90b01abe6c1eb50e0073b22bfc4bcf34feaabc6c88d ;; \
+         amd64) art=go2rtc_linux_amd64; expect=4446615151954aa0dd107f69f93cbc643058d891c685c02ac93c385c67c5b922 ;; \
+         arm64) art=go2rtc_linux_arm64; expect=60cf1bd3fa7fe6fbcbcba94fc61fc628a7576b14e4b485609b68160c86900b58 ;; \
+         armv7) art=go2rtc_linux_arm;   expect=6f30661c9f310cf84265a534dbd945394f4a70f82aba098a09850f4fa215bc91 ;; \
+         armv6) art=go2rtc_linux_armv6; expect=2602c5e27bb81a9302d66ec3c8ff3f699e00a0dd106502f84404689c1c17b5fa ;; \
          *) echo "unsupported architecture: $arch" >&2; exit 1 ;; \
        esac \
     && [ -z "$GO2RTC_SHA256" ] || expect="$GO2RTC_SHA256" \
