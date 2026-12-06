@@ -4,13 +4,13 @@ go 1.27.0
 
 require (
 	github.com/Eyevinn/hi264 v0.12.3
-	github.com/bluenviron/gortsplib/v5 v5.7.0
-	github.com/bluenviron/mediacommon/v2 v2.10.0
-	github.com/eclipse/paho.mqtt.golang v1.5.1
+	github.com/bluenviron/gortsplib/v5 v5.7.1
+	github.com/bluenviron/mediacommon/v2 v2.10.1
+	github.com/eclipse/paho.mqtt.golang v1.5.2
 	github.com/minio/minio-go/v7 v7.4.1
 	github.com/pion/rtp v1.10.6
 	gopkg.in/yaml.v3 v3.0.1
-	modernc.org/sqlite v1.62.0
+	modernc.org/sqlite v1.64.0
 )
 
 require (
