@@ -18,9 +18,17 @@ import (
 
 // ---------------- alerts: Pushover ---------------------------
 
-// pushRateMtx guards lastPushUnix: global send throttle shared by all cameras.
+// pushRateMtx guards pushLastByKey: the min_interval_s throttle is applied
+// per camera+type. A global slot used to let a motion alert on one camera
+// discard the person promotion of the same group or an alert from another
+// camera. Per-key throttling keeps the useful alert and still stops floods.
 var pushRateMtx sync.Mutex
-var lastPushUnix int64
+var pushLastByKey = map[string]int64{}
+
+// pushRateKey builds the throttle key for a camera+detection type.
+func pushRateKey(camID, eventType string) string {
+	return normalizeDetType(camID) + "|" + normalizeDetType(eventType)
+}
 
 // Re-arm on absence (alerts.pushover.rearm_s): see rearm.go. After a
 // notification for a camera+type the next ones are suppressed until that
@@ -493,6 +501,9 @@ func detCameraID(d *Detection) string {
 type pushTicket struct {
 	cfg      PushoverCfg
 	reserved int64
+	rateKey  string
+	prev     int64
+	hadPrev  bool
 	rearmKey string
 	ok       bool
 }
@@ -511,13 +522,14 @@ func pushPrepare(app *App, camID string, eventType string, title string) pushTic
 		return pushTicket{}
 	}
 	var now = time.Now().Unix()
+	var rateKey = pushRateKey(camID, eventType)
 	var reserved int64
 	if p.MinIntervalS > 0 {
 		pushRateMtx.Lock()
-		var elapsed = now - lastPushUnix
-		if lastPushUnix != 0 && elapsed < int64(p.MinIntervalS) {
+		var last = pushLastByKey[rateKey]
+		if last != 0 && now-last < int64(p.MinIntervalS) {
 			pushRateMtx.Unlock()
-			logIt(LDEBUG, "pushover throttled", map[string]string{"title": title, "elapsed": fmt.Sprintf("%d", elapsed)})
+			logIt(LDEBUG, "pushover throttled", map[string]string{"title": title, "elapsed": fmt.Sprintf("%d", now-last), "camera_id": camID, "type": normalizeDetType(eventType)})
 			return pushTicket{}
 		}
 		pushRateMtx.Unlock()
@@ -532,31 +544,38 @@ func pushPrepare(app *App, camID string, eventType string, title string) pushTic
 	if p.RearmS > 0 && camID != "" {
 		key = rearmKey(camID, eventType)
 	}
+	var prev int64
+	var hadPrev bool
 	if p.MinIntervalS > 0 {
 		pushRateMtx.Lock()
-		if lastPushUnix != 0 && now-lastPushUnix < int64(p.MinIntervalS) {
+		prev, hadPrev = pushLastByKey[rateKey]
+		if prev != 0 && now-prev < int64(p.MinIntervalS) {
 			// Another alert took the slot in between: give the key back.
 			pushRateMtx.Unlock()
 			rearmRestore(rearmPush, key)
 			return pushTicket{}
 		}
 		reserved = now
-		lastPushUnix = now
+		pushLastByKey[rateKey] = now
 		pushRateMtx.Unlock()
 	}
-	return pushTicket{cfg: p, reserved: reserved, rearmKey: key, ok: true}
+	return pushTicket{cfg: p, reserved: reserved, rateKey: rateKey, prev: prev, hadPrev: hadPrev, rearmKey: key, ok: true}
 }
 
 // rollback releases a reserved throttle slot (and the re-arm key) when the
 // send did not succeed.
 func (t pushTicket) rollback() {
 	rearmRestore(rearmPush, t.rearmKey)
-	if t.reserved == 0 {
+	if t.reserved == 0 || t.rateKey == "" {
 		return
 	}
 	pushRateMtx.Lock()
-	if lastPushUnix == t.reserved {
-		lastPushUnix = 0
+	if pushLastByKey[t.rateKey] == t.reserved {
+		if t.hadPrev {
+			pushLastByKey[t.rateKey] = t.prev
+		} else {
+			delete(pushLastByKey, t.rateKey)
+		}
 	}
 	pushRateMtx.Unlock()
 }

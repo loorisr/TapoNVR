@@ -31,6 +31,19 @@ const Red = "\x1b[31m"
 var logMtx sync.Mutex
 var logMin Lvl = LINFO
 
+// logColorEnabled is true only when stdout is a terminal (and NO_COLOR is
+// unset): docker logs/Loki/Promtail must receive plain JSON, not ANSI-wrapped
+// lines that break JSON parsers.
+var logColorEnabled = stdoutIsTerminal()
+
+func stdoutIsTerminal() bool {
+	if strings.TrimSpace(os.Getenv("NO_COLOR")) != "" {
+		return false
+	}
+	st, err := os.Stdout.Stat()
+	return err == nil && st.Mode()&os.ModeCharDevice != 0
+}
+
 func logName(l Lvl) string {
 	if l == LDEBUG {
 		return "DEBUG"
@@ -129,7 +142,10 @@ func logIt(l Lvl, msg string, kvs map[string]string) {
 	var line = "{" + strings.Join(parts, ",") + "}"
 	logMtx.Lock()
 	defer logMtx.Unlock()
-	_, _ = io.WriteString(os.Stdout, logColor(l)+line+Reset+"\n")
+	if logColorEnabled {
+		line = logColor(l) + line + Reset
+	}
+	_, _ = io.WriteString(os.Stdout, line+"\n")
 }
 
 // escapeJSON escapes a value for embedding inside an already-built JSON string

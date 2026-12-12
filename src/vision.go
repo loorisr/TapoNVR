@@ -70,6 +70,7 @@ func setVisionEnabled(b bool) {
 	visionMtx.Lock()
 	visionOn = b
 	visionMtx.Unlock()
+	persistToggle("vision", b)
 	mqttPublishState()
 }
 

@@ -51,18 +51,20 @@ func friendlyTS(unix int64) string {
 }
 
 func openDB(path string) (*DB, error) {
-	var cstr = "file:" + path
+	// Per-connection PRAGMAs belong in the DSN: database/sql may open a new
+	// connection after an ErrBadConn, and a one-shot Exec would leave it
+	// without busy_timeout/synchronous (then SQLITE_BUSY drops writes).
+	var cstr = "file:" + path + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)"
 	conn, cerr := sqlite.NewConnector(cstr)
 	if cerr != nil {
 		return nil, cerr
 	}
 	var store DB
 	store.db = sql.OpenDB(conn)
-	// Simultaneous cameras mean simultaneous writers. PRAGMAs like busy_timeout
-	// are per-connection while database/sql pools connections, so serialize
-	// everything through one connection: concurrent INSERT/UPDATEs wait
-	// instead of failing with SQLITE_BUSY (which would drop detections and
-	// strand grouping slots). WAL keeps external readers unblocked.
+	// Simultaneous cameras mean simultaneous writers. Serialize everything
+	// through one connection: concurrent INSERT/UPDATEs wait instead of
+	// failing with SQLITE_BUSY (which would drop detections and strand
+	// grouping slots). WAL keeps external readers unblocked.
 	// NOTE: CSV exports therefore paginate in short cursors (never one cursor
 	// across the whole HTTP response) so a long export cannot starve writers.
 	store.db.SetMaxOpenConns(1)
@@ -71,13 +73,16 @@ func openDB(path string) (*DB, error) {
 			logIt(LWARN, "db pragma failed", map[string]string{"pragma": pragma, "error": err.Error()})
 		}
 	}
-	// The DB stores camera credentials (rtsp_url/user/password) in plaintext:
-	// keep it owner-only.
+	// The DB stores detection metadata only: camera credentials are never
+	// written (see dbUpsertCam). Keep the file owner-only anyway.
 	_ = os.Chmod(path, 0o600)
 	_, errr := store.db.Exec("CREATE TABLE IF NOT EXISTS cameras(id TEXT PRIMARY KEY, name TEXT, enabled INTEGER, onvif_url TEXT, rtsp_url TEXT, username TEXT, password TEXT, ptz_available INTEGER, created_at INTEGER)")
 	if errr != nil {
 		return nil, errr
 	}
+	// One-time scrub of credentials stored by older versions: the table is
+	// never read, so keeping them only leaked secrets into backups.
+	_, _ = store.db.Exec("UPDATE cameras SET rtsp_url='', username='', password='' WHERE COALESCE(rtsp_url,'')<>'' OR COALESCE(username,'')<>'' OR COALESCE(password,'')<>''")
 	_, errr = store.db.Exec("CREATE TABLE IF NOT EXISTS detections(id TEXT PRIMARY KEY, camera_id TEXT, name TEXT, det_type TEXT, confidence REAL, started_at INTEGER, ended_at INTEGER, snapshot_path TEXT, clip_path TEXT, uploaded INTEGER DEFAULT 0, extra_snapshots TEXT, locked INTEGER DEFAULT 0, s3_expected INTEGER DEFAULT 0, size_bytes INTEGER DEFAULT 0)")
 	if errr != nil {
 		return nil, errr
@@ -133,6 +138,17 @@ func openDB(path string) (*DB, error) {
 	if errr != nil {
 		return nil, errr
 	}
+	// Persisted runtime switches and per-camera detection tuning: without
+	// these, a restart reverted every WebUI/HA change to the YAML defaults.
+	_, errr = store.db.Exec("CREATE TABLE IF NOT EXISTS runtime_state(key TEXT PRIMARY KEY, value TEXT, updated_at INTEGER)")
+	if errr != nil {
+		return nil, errr
+	}
+	_, errr = store.db.Exec("CREATE TABLE IF NOT EXISTS camera_overrides(camera_id TEXT PRIMARY KEY, source TEXT DEFAULT '', debounce_s INTEGER, hold_s INTEGER, updated_at INTEGER, baseline TEXT DEFAULT '')")
+	if errr != nil {
+		return nil, errr
+	}
+	_, _ = store.db.Exec("ALTER TABLE camera_overrides ADD COLUMN baseline TEXT DEFAULT ''")
 	_, _ = store.db.Exec("ALTER TABLE onvif_events ADD COLUMN detection_id TEXT")
 	_, _ = store.db.Exec("ALTER TABLE onvif_events ADD COLUMN bbox_json TEXT DEFAULT ''")
 	_, _ = store.db.Exec("CREATE INDEX IF NOT EXISTS idx_detections_started ON detections(started_at)")
@@ -189,10 +205,158 @@ func (s *DB) Close() error {
 // ---------------- store: query layer ------------------------
 
 func dbUpsertCam(store *DB, cam *CameraCfg, id string, ptz int) error {
+	// The cameras table is metadata only (never read by the app). Credentials
+	// are deliberately NOT persisted: writing rtsp_url/username/password here
+	// leaked camera secrets into db.sqlite and every data_dir backup without
+	// any code ever using them. Blank columns keep old schemas compatible.
 	var q = "INSERT INTO cameras(id,name,enabled,onvif_url,rtsp_url,username,password,ptz_available,created_at) VALUES(?,?,?,?,?,?,?,?,?)" +
 		" ON CONFLICT(id) DO UPDATE SET name=excluded.name, enabled=excluded.enabled, onvif_url=excluded.onvif_url, rtsp_url=excluded.rtsp_url, username=excluded.username, password=excluded.password, ptz_available=excluded.ptz_available"
-	_, e := store.db.Exec(q, id, cam.Name, cam.Enabled, cam.Onvif.Url, cam.RtspURL, cam.Onvif.Username, cam.Onvif.Password, ptz, time.Now().Unix())
+	_, e := store.db.Exec(q, id, cam.Name, cam.Enabled, cam.Onvif.Url, "", "", "", ptz, time.Now().Unix())
 	return e
+}
+
+// ---------------- runtime state persistence ----------------
+//
+// Runtime toggles and per-camera detection tuning used to live only in memory:
+// a Docker restart silently reverted them to the YAML values (and made the
+// "restart_required" source change impossible to actually apply). Persisting
+// them makes the WebUI/HA controls survive a restart.
+
+// dbGetRuntimeBool returns a persisted runtime boolean. ok=false when absent.
+func dbGetRuntimeBool(store *DB, key string) (value bool, ok bool) {
+	if store == nil || store.db == nil {
+		return false, false
+	}
+	var v string
+	if err := store.db.QueryRow("SELECT value FROM runtime_state WHERE key=?", key).Scan(&v); err != nil {
+		return false, false
+	}
+	return v == "1" || strings.EqualFold(v, "true"), true
+}
+
+// dbSetRuntimeBool persists a runtime boolean (best effort for callers).
+func dbSetRuntimeBool(store *DB, key string, value bool) error {
+	if store == nil || store.db == nil {
+		return nil
+	}
+	var v = "0"
+	if value {
+		v = "1"
+	}
+	_, err := store.db.Exec("INSERT INTO runtime_state(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at", key, v, time.Now().Unix())
+	return err
+}
+
+// cameraOverrideRow is one persisted per-camera detection tuning entry.
+type cameraOverrideRow struct {
+	camID    string
+	source   string
+	debounce sql.NullInt64
+	hold     sql.NullInt64
+	baseline string
+}
+
+// dbSaveCameraOverride persists the effective per-camera tuning. NULL
+// debounce/hold mean "inherit the global config". An empty source keeps the
+// previously stored source (a debounce-only update must not pin the YAML
+// detection.source forever).
+func dbSaveCameraOverride(store *DB, camID string, source string, debounce sql.NullInt64, hold sql.NullInt64) error {
+	if store == nil || store.db == nil {
+		return nil
+	}
+	_, err := store.db.Exec("INSERT INTO camera_overrides(camera_id,source,debounce_s,hold_s,updated_at) VALUES(?,?,?,?,?) ON CONFLICT(camera_id) DO UPDATE SET source=CASE WHEN excluded.source<>'' THEN excluded.source ELSE camera_overrides.source END, debounce_s=excluded.debounce_s, hold_s=excluded.hold_s, updated_at=excluded.updated_at", camID, source, debounce, hold, time.Now().Unix())
+	return err
+}
+
+// dbSetCameraOverrideBaseline records the YAML signature (camera name +
+// YAML source/debounce/hold) the override was made against.
+func dbSetCameraOverrideBaseline(store *DB, camID string, baseline string) error {
+	if store == nil || store.db == nil {
+		return nil
+	}
+	_, err := store.db.Exec("UPDATE camera_overrides SET baseline=? WHERE camera_id=?", baseline, camID)
+	return err
+}
+
+// camYAMLBaseline holds, per camera id, the YAML signature captured at boot
+// before any stored override is applied (guarded by camOverrideMtx).
+var camYAMLBaseline = map[string]string{}
+
+// camBaselineSig is the YAML signature of a camera's detection tuning. The id
+// is index-based (camN), so the name is included: reordering cameras in
+// config.yaml must not apply one camera's override to another.
+func camBaselineSig(cfg *Config, cam *CameraCfg) string {
+	return cam.Name + "|" + camDetectionSource(cfg, cam) + "|" + strconv.Itoa(camDebounceS(cfg, cam)) + "|" + strconv.Itoa(camHoldS(cfg, cam))
+}
+
+// camYAMLBaselineFor returns the boot-time YAML signature of a camera.
+func camYAMLBaselineFor(camID string) string {
+	camOverrideMtx.Lock()
+	defer camOverrideMtx.Unlock()
+	return camYAMLBaseline[camID]
+}
+
+// dbLoadCameraOverrides returns every persisted per-camera tuning row.
+func dbLoadCameraOverrides(store *DB) ([]cameraOverrideRow, error) {
+	if store == nil || store.db == nil {
+		return nil, nil
+	}
+	rows, err := store.db.Query("SELECT camera_id, COALESCE(source,''), debounce_s, hold_s, COALESCE(baseline,'') FROM camera_overrides")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []cameraOverrideRow
+	for rows.Next() {
+		var r cameraOverrideRow
+		if serr := rows.Scan(&r.camID, &r.source, &r.debounce, &r.hold, &r.baseline); serr != nil {
+			return nil, serr
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// applyStoredCameraOverrides reapplies persisted tuning before the detectors
+// start. It runs before rememberCamBootSources, so a stored source change is
+// applied at boot instead of asking for a restart that would undo it.
+func applyStoredCameraOverrides(app *App) {
+	// Capture the YAML signatures before any override mutates the config.
+	for i := range app.cfg.Cameras {
+		var sig = camBaselineSig(app.cfg, &app.cfg.Cameras[i])
+		camOverrideMtx.Lock()
+		camYAMLBaseline[fmt.Sprintf("cam%d", i)] = sig
+		camOverrideMtx.Unlock()
+	}
+	rows, err := dbLoadCameraOverrides(app.db)
+	if err != nil {
+		logIt(LWARN, "camera overrides load failed", map[string]string{"error": err.Error()})
+		return
+	}
+	for _, r := range rows {
+		cam, idx := cameraByID(app, r.camID)
+		if cam == nil || idx < 0 {
+			continue
+		}
+		// config.yaml changed for this camera (or cameras were reordered)
+		// since the override was saved: the file wins.
+		if r.baseline != camYAMLBaselineFor(r.camID) {
+			logIt(LINFO, "stored camera detection override dropped (config changed)", map[string]string{"camera": cam.Name, "id": r.camID})
+			continue
+		}
+		if s := strings.ToLower(strings.TrimSpace(r.source)); s != "" {
+			switch s {
+			case "onvif", "rtsp", "both", "off":
+				cam.DetectionSource = s
+			}
+		}
+		if r.debounce.Valid {
+			setCamDebounce(r.camID, int(r.debounce.Int64))
+		}
+		if r.hold.Valid {
+			setCamHold(r.camID, int(r.hold.Int64))
+		}
+	}
 }
 
 func dbInsertDetection(store *DB, d *Detection) error {
@@ -351,6 +515,14 @@ func detectionTags(d *Detection) []string {
 
 func dbSetUploaded(store *DB, id string) error {
 	_, e := store.db.Exec("UPDATE detections SET uploaded=1 WHERE id=?", id)
+	return e
+}
+
+// dbResetUploaded puts a row back in the pending S3 set after a later file
+// upload failed (e.g. a burst extra or a retried primary snapshot). Without
+// this an early assembleClip success could mask the failure forever.
+func dbResetUploaded(store *DB, id string) error {
+	_, e := store.db.Exec("UPDATE detections SET uploaded=0 WHERE id=? AND s3_expected=1", id)
 	return e
 }
 
@@ -885,7 +1057,23 @@ func dbApplyVisionExclusion(store *DB, detID string, snapIndex int, overrides ma
 }
 
 func listOnvifEvents(store *DB, from int64, to int64, camera string, dtype string) ([]OnvifEvent, error) {
+	return listOnvifEventsPage(store, from, to, camera, dtype, 1000, 0)
+}
+
+// listOnvifEventsPage is listOnvifEvents with limit/offset pagination (the
+// table can hold tens of thousands of raw events). limit <= 0 uses 1000,
+// capped at 5000; offset <= 0 starts at the newest row.
+func listOnvifEventsPage(store *DB, from int64, to int64, camera string, dtype string, limit int, offset int) ([]OnvifEvent, error) {
 	var out []OnvifEvent
+	if limit <= 0 {
+		limit = 1000
+	}
+	if limit > 5000 {
+		limit = 5000
+	}
+	if offset < 0 {
+		offset = 0
+	}
 	var q = "SELECT id, camera_id, camera_name, det_type, created_at, detection_id, bbox_json FROM onvif_events"
 	var cond []string
 	if from > 0 {
@@ -903,7 +1091,7 @@ func listOnvifEvents(store *DB, from int64, to int64, camera string, dtype strin
 	if len(cond) > 0 {
 		q += " WHERE " + strings.Join(cond, " AND ")
 	}
-	q += " ORDER BY created_at DESC LIMIT 1000"
+	q += " ORDER BY created_at DESC LIMIT ? OFFSET ?"
 	var args []any
 	if from > 0 {
 		args = append(args, from)
@@ -917,6 +1105,7 @@ func listOnvifEvents(store *DB, from int64, to int64, camera string, dtype strin
 	if dtype != "" {
 		args = append(args, dtype)
 	}
+	args = append(args, limit, offset)
 	var rs, e = store.db.Query(q, args...)
 	if e != nil {
 		return nil, e

@@ -1,7 +1,11 @@
 package main
 
 import (
+	"context"
+	"errors"
+	"flag"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -11,6 +15,10 @@ import (
 	"syscall"
 	"time"
 )
+
+// version is overridable at build time with
+// -ldflags "-X main.version=1.2.3".
+var version = "dev"
 
 func main() {
 	os.Exit(run(os.Args[1:]))
@@ -39,10 +47,26 @@ func run(args []string) int {
 	if len(args) >= 1 && args[0] == "--healthcheck" {
 		return runHealthcheck(args[1:])
 	}
+	// Root context canceled on SIGINT/SIGTERM: HTTP shutdown and recordings
+	// are finalized before the process exits (no more os.Exit in the signal
+	// path, which discarded in-flight clips).
+	ctx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stopSignals()
 	var path string
-	if len(args) >= 2 && args[0] == "--config" {
-		path = args[1]
-	} else {
+	var showVersion bool
+	var fs = flag.NewFlagSet("taponvr", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	fs.StringVar(&path, "config", "", "path to the YAML configuration")
+	fs.BoolVar(&showVersion, "version", false, "print the version and exit")
+	if err := fs.Parse(args); err != nil {
+		logIt(LERR, "bad arguments", map[string]string{"error": err.Error(), "hint": "usage: taponvr --config <path>.yaml [--version]"})
+		return 1
+	}
+	if showVersion {
+		fmt.Println("taponvr " + version)
+		return 0
+	}
+	if path == "" {
 		logIt(LERR, "missing --config <path>", map[string]string{"hint": "usage: taponvr --config <path>.yaml"})
 		return 1
 	}
@@ -51,14 +75,28 @@ func run(args []string) int {
 		logIt(LERR, "failed to load config", map[string]string{"path": path, "error": cerr.Error()})
 		return 1
 	}
+	// Create the data dir if missing and tighten it to owner-only. A
+	// pre-existing directory is only chmod-ed when it belongs to this UID and
+	// carries no sticky bit: a bare-metal root with data_dir=/tmp used to
+	// remove /tmp's sticky/world-write bits (before validateDataDirs started
+	// rejecting it), and a shared NAS mount must keep its own permissions.
+	var dataDirCreated bool
+	if _, serr := os.Stat(cfg.Server.DataDir); errors.Is(serr, os.ErrNotExist) {
+		dataDirCreated = true
+	}
 	if e := os.MkdirAll(cfg.Server.DataDir, 0o750); e != nil {
 		// Non-fatal here: openDB reports the actionable permission hint if the
 		// directory really is unusable.
 		logIt(LWARN, "failed to create data dir", map[string]string{"dir": cfg.Server.DataDir, "error": e.Error()})
-	} else {
-		// Media + DB live here (incl. camera credentials in db.sqlite):
-		// keep it owner-only even when a pre-existing dir is looser.
-		_ = os.Chmod(cfg.Server.DataDir, 0o750)
+	} else if st, serr := os.Stat(cfg.Server.DataDir); serr == nil {
+		var safeToChmod = dataDirCreated
+		if !safeToChmod {
+			var sys, ok = st.Sys().(*syscall.Stat_t)
+			safeToChmod = ok && int(sys.Uid) == os.Getuid() && st.Mode()&os.ModeSticky == 0
+		}
+		if safeToChmod {
+			_ = os.Chmod(cfg.Server.DataDir, 0o750)
+		}
 	}
 	// Probe writability explicitly: an existing directory owned by another
 	// UID (a named volume created by an older image build, or a bind-mount
@@ -84,6 +122,8 @@ func run(args []string) int {
 		return 1
 	}
 	logIt(LINFO, "config loaded", map[string]string{"path": path, "cameras": strconv.Itoa(len(cfg.Cameras)), "port": strconv.Itoa(cfg.Server.Port)})
+	// Available to the runtime-toggle persistence helpers from here on.
+	appDB = store
 	for i := range cfg.Cameras {
 		if !cfg.Cameras[i].Enabled {
 			logIt(LWARN, "camera disabled (enabled:false), skipping record/onvif/rtsp/stream", map[string]string{"camera": cfg.Cameras[i].Name, "id": fmt.Sprintf("cam%d", i)})
@@ -101,16 +141,34 @@ func run(args []string) int {
 		}
 	}
 	var app = initApp(cfg, store)
+	// Persisted runtime switches (WebUI/Home Assistant) win over the YAML
+	// defaults: a "Detection OFF" set from HA must survive a container restart.
+	initToggle("detection", true, setDetectionEnabled)
+	initToggle("recording", cfg.Record.Enabled, setRecordingEnabled)
+	initToggle("s3", cfg.Storage.Enabled, setS3UploadEnabled)
+	initToggle("snapshots", cfg.Record.Snapshots.Enabled, setSnapshotsEnabled)
+	initToggle("pushover", cfg.Alerts.Pushover.Enabled, setPushoverEnabled)
+	// Vision/LLM cannot be enabled beyond their configured master switch.
+	// A master switch off in YAML forces the runtime switch off, whatever was
+	// persisted.
+	initVision(&cfg.Vision, false)
+	if cfg.Vision.Enabled {
+		initToggle("vision", true, setVisionEnabled)
+	} else {
+		setVisionEnabled(false)
+	}
+	if cfg.LLM.Enabled {
+		initToggle("llm", true, setLLMEnabled)
+	} else {
+		setLLMEnabled(false)
+	}
 	if pw := cfg.Server.Auth.Password; pw == "" || pw == "changeme" || pw == "CHANGEME" || pw == "admin" || len(pw) < 8 {
 		logIt(LWARN, "insecure auth: set server.auth.password", map[string]string{"hint": "use a strong password (>=8 chars, not admin/changeme) before production"})
 	}
-	// Initialize runtime toggles from config
-	setRecordingEnabled(cfg.Record.Enabled)
-	setS3UploadEnabled(cfg.Storage.Enabled)
-	setSnapshotsEnabled(cfg.Record.Snapshots.Enabled)
-	setPushoverEnabled(cfg.Alerts.Pushover.Enabled)
-	initVision(&cfg.Vision, cfg.Vision.Enabled)
-	setLLMEnabled(cfg.LLM.Enabled)
+	// Per-camera detection tuning persisted by POST /api/cameras/{id}/detection:
+	// apply before the detectors start so a stored source change takes effect
+	// on this boot (previously "restart_required" could never be satisfied).
+	applyStoredCameraOverrides(&app)
 	if cfg.LLM.Enabled && cfg.LLM.APIKey != "" && strings.HasPrefix(strings.ToLower(cfg.LLM.URL), "http://") {
 		logIt(LWARN, "llm api_key sent over plain HTTP; use https or an isolated LAN", nil)
 	}
@@ -133,6 +191,9 @@ func run(args []string) int {
 	// Boot retention must not delay the API: on a big/S3 archive the pass
 	// takes minutes (Docker HEALTHCHECK would then crash-loop the container).
 	// The daily loop still runs in the foreground on schedule.
+	// Unfinished .mp4.ts files from an unclean shutdown have no DB row and
+	// would never be listed or pruned: remove them before recording starts.
+	cleanupManualTemps(&app)
 	go pruneOnce(&app)
 	startPruneLoop(&app)
 	startStream(&app)
@@ -142,10 +203,15 @@ func run(args []string) int {
 	snapshotWarmupStart(&app)
 	detectionRTSPStart(&app)
 	initMqtt(&app)
-	handleSignals()
-	appDB = store
-	var serr = serve(&app)
+	var serr = serve(&app, ctx)
+	// Graceful teardown: finalize manual recordings (flush + DB row), wait for
+	// in-flight clip assemblies, then stop go2rtc and close SQLite.
+	stopAllManualRecords(&app, 8*time.Second)
+	waitClipJobs(8 * time.Second)
 	stopMqtt()
+	// Stop persistence before closing: an MQTT/UI caller racing shutdown must
+	// not write to a closing SQLite handle.
+	appDB = nil
 	stopStream()
 	store.Close()
 	if serr != nil {
@@ -163,6 +229,8 @@ func runHealthcheck(args []string) int {
 	for i, a := range args {
 		if a == "--config" && i+1 < len(args) {
 			path = args[i+1]
+		} else if strings.HasPrefix(a, "--config=") {
+			path = strings.TrimPrefix(a, "--config=")
 		}
 	}
 	var port = 8971
@@ -189,25 +257,9 @@ func runHealthcheck(args []string) int {
 	return 1
 }
 
-// appDB is closed on SIGTERM/SIGINT so the SQLite WAL is checkpointed
-// instead of aborting via os.Exit with an open handle.
+// appDB is the process-wide DB handle used by runtime-toggle persistence. It
+// is closed after the HTTP server stopped and recordings were finalized.
 var appDB *DB
-
-// handleSignals stops the child go2rtc process and exits when the server is
-// terminated, so no orphaned go2rtc is left running.
-func handleSignals() {
-	var ch = make(chan os.Signal, 1)
-	signal.Notify(ch, os.Interrupt, syscall.SIGTERM)
-	go func() {
-		<-ch
-		stopMqtt()
-		stopStream()
-		if appDB != nil {
-			appDB.Close()
-		}
-		os.Exit(0)
-	}()
-}
 
 // stopStream terminates the go2rtc child process if it is still running.
 // The monitor goroutine in startStream owns cmd.Wait(); here we only signal it

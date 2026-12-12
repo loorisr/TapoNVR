@@ -4,7 +4,9 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"github.com/Eyevinn/hi264/pkg/decoder"
@@ -12,7 +14,6 @@ import (
 	"github.com/bluenviron/gortsplib/v5/pkg/base"
 	"github.com/bluenviron/gortsplib/v5/pkg/description"
 	"github.com/bluenviron/gortsplib/v5/pkg/format"
-	"github.com/bluenviron/gortsplib/v5/pkg/format/rtph264"
 	"github.com/bluenviron/mediacommon/v2/pkg/codecs/h264"
 	mp4codecs "github.com/bluenviron/mediacommon/v2/pkg/formats/mp4/codecs"
 	"github.com/bluenviron/mediacommon/v2/pkg/formats/mpegts"
@@ -292,9 +293,34 @@ type manualRecState struct {
 	tmp    string
 	start  int64
 	id     string
+	// errMsg is the latest capture error (connection lost, writer failure),
+	// exposed by the record status API so the UI can show a dead recording
+	// instead of a truthful-looking "recording" badge for 30 minutes.
+	errMsg string
 	// done is closed once manualRecordLoop has flushed and closed its writer,
 	// so stopManualRecord waits for the flush instead of guessing with a sleep.
 	done chan struct{}
+}
+
+// setManualRecError records the latest capture error for status reporting.
+// Callers hold no lock; the manualRecMtx guards the field.
+func (st *manualRecState) setManualRecError(msg string) {
+	if st == nil {
+		return
+	}
+	manualRecMtx.Lock()
+	st.errMsg = msg
+	manualRecMtx.Unlock()
+}
+
+// manualRecError returns the latest capture error ("" when healthy).
+func (st *manualRecState) manualRecError() string {
+	if st == nil {
+		return ""
+	}
+	manualRecMtx.Lock()
+	defer manualRecMtx.Unlock()
+	return st.errMsg
 }
 
 var manualRecMtx sync.Mutex
@@ -332,13 +358,20 @@ func (b *CameraBuffer) unpin() {
 
 // bufferBaseDir resolves where the rolling buffer lives. When record.buffer_dir is
 // set it is used verbatim; otherwise we prefer a RAM-backed tmpfs so the
-// continuously-recycled segments never write to durable flash.
+// continuously-recycled segments never write to durable flash. The default
+// directory includes the port and a hash of data_dir so two instances on the
+// same host never share (and RemoveAll) each other's ring.
 func bufferBaseDir(app *App) string {
 	if app.cfg.Record.BufferDir != "" {
 		return app.cfg.Record.BufferDir
 	}
+	var tag = fmt.Sprintf("%d", app.cfg.Server.Port)
+	if app.cfg.Server.DataDir != "" {
+		var sum = sha256.Sum256([]byte(app.cfg.Server.DataDir))
+		tag += "-" + hex.EncodeToString(sum[:4])
+	}
 	if _, e := os.Stat("/dev/shm"); e == nil {
-		return "/dev/shm/taponvr/buffer"
+		return "/dev/shm/taponvr/" + tag + "/buffer"
 	}
 	return app.cfg.Server.DataDir + "/buffer"
 }
@@ -374,11 +407,9 @@ func buffersStart(app *App) {
 		// The ring is disposable: drop stale segments from a previous run so
 		// fresh run/segIdx numbering can't collide with (and truncate) them.
 		_ = os.RemoveAll(b.dir)
-		if err := ensureDir(b.dir); err != nil {
-			logIt(LWARN, "recording buffer dir unavailable, retrying", map[string]string{"camera": camID, "error": err.Error()})
-			time.Sleep(3 * time.Second)
-			continue
-		}
+		// Directory creation lives in bufferRecorder (which retries forever):
+		// a transient failure here must not permanently disable this camera's
+		// pre-roll until the next restart.
 		go bufferRecorder(app, b)
 		go bufferWatcher(b)
 	}
@@ -400,7 +431,18 @@ type tsSegmentWriter struct {
 }
 
 func newTsSegmentWriter(path string, sps, pps []byte) (*tsSegmentWriter, error) {
-	f, err := os.Create(path)
+	return newTsSegmentWriterOpt(path, sps, pps, false)
+}
+
+// newTsSegmentWriterOpt opens a TS writer, optionally appending to an existing
+// file. Manual recordings reconnect by appending a fresh TS stream (PAT/PMT +
+// new timestamps) to the same file: MPEG-TS is designed to be concatenated.
+func newTsSegmentWriterOpt(path string, sps, pps []byte, appendMode bool) (*tsSegmentWriter, error) {
+	var flags = os.O_CREATE | os.O_WRONLY | os.O_TRUNC
+	if appendMode {
+		flags = os.O_CREATE | os.O_WRONLY | os.O_APPEND
+	}
+	f, err := os.OpenFile(path, flags, 0o640)
 	if err != nil {
 		return nil, err
 	}
@@ -485,6 +527,11 @@ func bufferRecorder(app *App, b *CameraBuffer) {
 		run := b.run
 		b.mu.Unlock()
 
+		if err := ensureDir(b.dir); err != nil {
+			logIt(LWARN, "recording buffer dir unavailable, retrying", map[string]string{"camera": b.camID, "error": err.Error()})
+			time.Sleep(3 * time.Second)
+			continue
+		}
 		u, err := base.ParseURL(b.src)
 		if err != nil {
 			logIt(LWARN, "recording start failed", map[string]string{"camera": b.camID, "error": err.Error()})
@@ -595,9 +642,6 @@ func bufferRecorder(app *App, b *CameraBuffer) {
 			}
 			au, err := rtpDec.Decode(pkt)
 			if err != nil {
-				if !errors.Is(err, rtph264.ErrNonStartingPacketAndNoPrevious) && !errors.Is(err, rtph264.ErrMorePacketsNeeded) {
-					// ignore
-				}
 				return
 			}
 			// rotate segment on wall-clock segSec
@@ -758,6 +802,47 @@ var (
 	clipDropped    int64 // atomic: assemblies dropped (pending overflow)
 )
 
+// Clip/event recording jobs are tracked so graceful shutdown can wait for the
+// files and DB rows to be finalized before closing the database. clipsSealed
+// prevents a late Add racing Wait (WaitGroup forbids Add after Wait starts).
+var (
+	clipJobMtx  sync.Mutex
+	clipJobWG   sync.WaitGroup
+	clipsSealed bool
+)
+
+// clipJobStart registers one recording job. False when shutdown has sealed the
+// tracker: the caller must not start new work.
+func clipJobStart() bool {
+	clipJobMtx.Lock()
+	defer clipJobMtx.Unlock()
+	if clipsSealed {
+		return false
+	}
+	clipJobWG.Add(1)
+	return true
+}
+
+func clipJobDone() { clipJobWG.Done() }
+
+// waitClipJobs waits up to timeout for running clip/event recordings. It seals
+// the tracker first so no new job can start behind the wait.
+func waitClipJobs(timeout time.Duration) {
+	clipJobMtx.Lock()
+	clipsSealed = true
+	clipJobMtx.Unlock()
+	var done = make(chan struct{})
+	go func() {
+		clipJobWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(timeout):
+		logIt(LWARN, "shutdown: clip jobs still running", map[string]string{"timeout_s": strconv.Itoa(int(timeout.Seconds()))})
+	}
+}
+
 const (
 	clipPoolSize   = 4
 	clipMaxPending = 16
@@ -814,8 +899,15 @@ func clipStats() (queue, running, dropped int64) {
 // pin taken by collectDetection to the assembly goroutine (released here if
 // the assembly is dropped, otherwise by assembleClip).
 func clipAssembleAsync(app *App, b *CameraBuffer, detID string, out string, eventT int64, pinHeld bool) {
+	if !clipJobStart() {
+		if pinHeld {
+			b.unpin()
+		}
+		return
+	}
 	if clipPoolTryAcquire() {
 		go func() {
+			defer clipJobDone()
 			defer clipPoolRelease()
 			assembleClip(app, b, detID, out, eventT, pinHeld)
 		}()
@@ -825,6 +917,7 @@ func clipAssembleAsync(app *App, b *CameraBuffer, detID string, out string, even
 	if pending > clipMaxPending {
 		atomic.AddInt64(&clipQueueDepth, -1)
 		atomic.AddInt64(&clipDropped, 1)
+		clipJobDone()
 		if pinHeld {
 			b.unpin()
 		}
@@ -833,6 +926,7 @@ func clipAssembleAsync(app *App, b *CameraBuffer, detID string, out string, even
 		return
 	}
 	go func() {
+		defer clipJobDone()
 		p := clipPoolInit()
 		p <- struct{}{} // block until a slot frees
 		atomic.AddInt64(&clipQueueDepth, -1)
@@ -1042,15 +1136,13 @@ func assembleClip(app *App, b *CameraBuffer, detID string, out string, eventT in
 		mqttPublishDetection(det)
 	}
 	if s3UploadEnabled() {
-		// Streamed from disk: a clip can be hundreds of MB and must never be
-		// buffered as a whole just to be uploaded.
-		if s3PutFile(app, s3KeyForPath(out), out, clipContentType(out)) == nil {
-			if err := dbSetUploaded(app.db, detID); err != nil {
-				logIt(LWARN, "db uploaded flag failed", map[string]string{"error": err.Error()})
-			}
-		} else {
-			if _, err := app.db.db.Exec("UPDATE detections SET uploaded=0 WHERE id=?", detID); err != nil {
-				logIt(LWARN, "db uploaded reset failed", map[string]string{"error": err.Error()})
+		// Retry every file of the row, not just the clip: an earlier primary
+		// snapshot upload may have failed, and marking uploaded=1 here used to
+		// strand it forever. s3RetryOne resets the flag on any failure so the
+		// hourly retry loop keeps trying.
+		if det, derr := getDetection(app.db, detID); derr == nil && det != nil {
+			if !s3RetryOne(app, det) {
+				logIt(LWARN, "s3 upload pending after clip assembly", map[string]string{"id": detID})
 			}
 		}
 	}
@@ -1082,6 +1174,31 @@ func concatTsSegments(chosen []string, out string) error {
 			return err
 		}
 		fin.Close()
+	}
+	return nil
+}
+
+// writePresentationAtomic writes an MP4 to a temporary sibling and renames it
+// into place: a full disk or a crash mid-write must not leave a truncated file
+// that the API then advertises as a valid clip.
+func writePresentationAtomic(pres *pmp4.Presentation, out string) error {
+	var tmp = out + ".tmp"
+	fout, err := os.Create(tmp)
+	if err != nil {
+		return err
+	}
+	if err := pres.Marshal(fout); err != nil {
+		fout.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := fout.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, out); err != nil {
+		_ = os.Remove(tmp)
+		return err
 	}
 	return nil
 }
@@ -1231,12 +1348,7 @@ func transmuxTsSegmentsToMp4(chosen []string, out string) error {
 			Samples: pmp4Samples,
 		}},
 	}
-	fout, err := os.Create(out)
-	if err != nil {
-		return err
-	}
-	defer fout.Close()
-	return pres.Marshal(fout)
+	return writePresentationAtomic(pres, out)
 }
 
 // recordClipGo records the RTSP stream for `durSec` seconds directly to MP4 (event mode, no buffer).
@@ -1293,6 +1405,7 @@ func recordClipGo(src string, durSec int, out string) error {
 	var sps, pps = forma.SPS, forma.PPS
 	var dtsExt *h264.DTSExtractor
 	var mu sync.Mutex
+	var payloadBytes int64
 	var done = make(chan error, 1)
 	c.OnPacketRTP(medi, forma, func(pkt *rtp.Packet) {
 		pts, ok := c.PacketPTS(medi, pkt)
@@ -1301,8 +1414,6 @@ func recordClipGo(src string, durSec int, out string) error {
 		}
 		au, err := rtpDec.Decode(pkt)
 		if err != nil {
-			if !errors.Is(err, rtph264.ErrNonStartingPacketAndNoPrevious) && !errors.Is(err, rtph264.ErrMorePacketsNeeded) {
-			}
 			return
 		}
 		// capture sps/pps + DTS init/extract + append are a single critical
@@ -1355,22 +1466,18 @@ func recordClipGo(src string, durSec int, out string) error {
 			}
 		}
 		// Bound retained samples with the transmux payload cap: a runaway
-		// window truncates instead of OOMing (same budget as transmux).
+		// window truncates instead of OOMing (same budget as transmux). A
+		// running counter avoids re-walking every retained sample per packet.
 		var auBytes int64
 		for _, nalu := range au {
 			auBytes += int64(len(nalu) + 4)
 		}
-		var curBytes int64
-		for _, s := range samples {
-			for _, nalu := range s.au {
-				curBytes += int64(len(nalu) + 4)
-			}
-		}
-		if curBytes+auBytes > transmuxPayloadCap {
+		if payloadBytes+auBytes > transmuxPayloadCap {
 			mu.Unlock()
 			logIt(LWARN, "event capture truncated at payload cap", map[string]string{"cap_mb": "512"})
 			return
 		}
+		payloadBytes += auBytes
 		samples = append(samples, capSample{pts: pts, dts: dts, au: au, isIDR: isIDR})
 		mu.Unlock()
 	})
@@ -1445,12 +1552,7 @@ func recordClipGo(src string, durSec int, out string) error {
 			Samples: pmp4Samples,
 		}},
 	}
-	fout, err := os.Create(out)
-	if err != nil {
-		return err
-	}
-	defer fout.Close()
-	return pres.Marshal(fout)
+	return writePresentationAtomic(pres, out)
 }
 
 // grabSnapshotNative takes a JPEG via the cached ONVIF GetSnapshotUri + HTTP
@@ -1782,8 +1884,6 @@ func grabSnapshotViaGortsplibHi264(rtspURL, camID, dest string, timeout time.Dur
 		}
 		au, err := rtpDec.Decode(pkt)
 		if err != nil {
-			if !errors.Is(err, rtph264.ErrNonStartingPacketAndNoPrevious) && !errors.Is(err, rtph264.ErrMorePacketsNeeded) {
-			}
 			return
 		}
 		if !h264.IsRandomAccess(au) {
@@ -2356,13 +2456,14 @@ func collectDetectionWithID(app *App, camID string, camName string, src string, 
 	// can wait on it; in "primary" mode it stays nil (legacy behavior).
 	var bestMode = snapOn && pushoverEnabled() && app.cfg.Alerts.Pushover.SendSnapshot && pushoverPickBest(app.cfg.Alerts.Pushover)
 	var snapSet *detSnapSet
+	var primaryPlaceholder bool
 	// Vision LLM: register the detection before any async producer starts, so
 	// the analysis runs once the row, the timed snapshot burst and the clip it
 	// needs are all on disk (each producer reports below, success or not).
 	if src != "" && llmAutoActive(app) && !detGateMuted(id, rearmLLM) {
 		var ls = app.cfg.LLM.Source
 		var needSnaps = snapOn && (extraCount > 0 || continuous) && llmUsesSnapshots(ls)
-		var needClip = recordOn && app.cfg.Record.Mode == "buffer" && (llmUsesVideo(ls) || !snapOn)
+		var needClip = recordOn && (llmUsesVideo(ls) || !snapOn)
 		llmTrack(app, id, needSnaps, needClip)
 	}
 
@@ -2405,6 +2506,7 @@ func collectDetectionWithID(app *App, camID string, camName string, src string, 
 				logIt(LDEBUG, "snapshot captured", map[string]string{
 					"camera": camID, "snapshot": "primary", "path": snap, "source": source,
 				})
+				primaryPlaceholder = source == "placeholder"
 				// The trigger-frame boxes only describe this image when the
 				// frame is fresh and close to the trigger: a buffer IDR can
 				// precede the SEI event by one GOP, and a slow grab moves the
@@ -2482,24 +2584,25 @@ func collectDetectionWithID(app *App, camID string, camName string, src string, 
 					// Refresh the cached total size with the extra snapshots.
 					if det, derr := getDetection(app.db, id); derr == nil && det != nil {
 						_ = dbSetSize(app.db, id, detectionSize(det))
-					}
-					if s3UploadEnabled() {
-						for _, p := range extra {
-							if uerr := s3PutFile(app, s3KeyForPath(p), p, "image/jpeg"); uerr != nil {
-								logIt(LWARN, "s3 snapshot upload failed", map[string]string{"id": id, "path": p, "error": uerr.Error()})
+						// Upload the burst only (the clip is uploaded by its own
+						// producer: re-sending hundreds of MB here was wasteful).
+						// A failure resets the uploaded flag so the hourly retry
+						// loop picks the row up; logging-only lost failed extras
+						// forever.
+						if s3UploadEnabled() {
+							var jobs []s3PutJob
+							for _, p := range extra {
+								jobs = append(jobs, s3PutJob{key: s3KeyForPath(p), path: p, contentType: "image/jpeg"})
+							}
+							if len(jobs) > 0 && !s3PutFiles(app, jobs) {
+								_ = dbResetUploaded(app.db, id)
+								logIt(LWARN, "s3 upload pending after snapshot burst", map[string]string{"id": id})
 							}
 						}
 					}
 					// Vision on burst extras (only when vision.snapshots=all).
 					queueVisionForExtras(app, id, extra)
 				}()
-			}
-		}
-		if recordOn && app.cfg.Record.Mode != "buffer" {
-			// Legacy event mode: record clip via Go RTSP (no ffmpeg).
-			if err := recordClipGo(src, app.cfg.Record.PostDetection, clip); err != nil {
-				logIt(LWARN, "event clip failed", map[string]string{"camera": camID, "error": err.Error()})
-				_ = os.Remove(clip)
 			}
 		}
 	}
@@ -2517,17 +2620,20 @@ func collectDetectionWithID(app *App, camID string, camName string, src string, 
 	d.detTypes = d.detType
 	d.detSource = normalizeDetSource(srcKind)
 	d.confidence = 0.9
-	d.startedAt = now - int64(app.cfg.Record.PreDetection)
+	// Buffer mode starts the clip pre_detection seconds before the event (the
+	// rolling buffer provides that footage). Event mode has no pre-roll: the
+	// recording starts now, so a startedAt shifted back would lie.
+	d.startedAt = now
+	if app.cfg.Record.Mode == "buffer" {
+		d.startedAt = now - int64(app.cfg.Record.PreDetection)
+	}
 	d.endedAt = endedAt
 	d.bboxJSON = bbox
-	// A clip exists when recording is on and we are NOT in buffer mode (buffer
-	// mode clip is assembled asynchronously by assembleClip and stored later).
+	// Event-mode clips are recorded asynchronously after the row is inserted
+	// (recordEventClipAsync stores clip_path when the file is ready); buffer
+	// mode is assembled asynchronously by assembleClip. Either way the row is
+	// inserted without a clip path and the UI shows "assembling…".
 	var clipPath string
-	if recordOn && app.cfg.Record.Mode != "buffer" {
-		if s, e := os.Stat(clip); e == nil && s.Size() > 0 {
-			clipPath = clip
-		}
-	}
 	// Only advertise a snapshot when the file really exists (e.g. snapshots
 	// disabled means no file was written) so clients don't get a 404 link.
 	var snapPath string
@@ -2582,14 +2688,13 @@ func collectDetectionWithID(app *App, camID string, camName string, src string, 
 	// endpoint and must not stall the ONVIF webhook response or the grouping
 	// path. Pushover is a separate goroutine so a slow upload never delays the
 	// alert (and vice versa).
-	go func(app *App, snap, clipPath, id, mode string, snapOn, recordOn bool, hasSrc bool) {
+	go func(app *App, snap, id string, snapOn, recordOn bool, hasSrc bool) {
 		if !s3UploadEnabled() || !hasSrc {
 			return
 		}
 		// Upload each artifact independently: a failed/absent snapshot must
-		// not suppress the clip upload (event mode has no later retry pass
-		// unless the user triggers one) and snapshots can be disabled while
-		// recording still produces a clip.
+		// not suppress the clip upload (the clip is stored later by the async
+		// recorder and uploaded from there).
 		var allOK = true
 		if snapOn {
 			if snap == "" {
@@ -2599,21 +2704,19 @@ func collectDetectionWithID(app *App, camID string, camName string, src string, 
 				allOK = false
 			}
 		}
-		var clipPending = recordOn && mode == "buffer"
-		if recordOn && mode != "buffer" {
-			if clipPath == "" {
-				allOK = false // expected clip absent
-			} else if e2 := s3PutFile(app, s3KeyForPath(clipPath), clipPath, clipContentType(clipPath)); e2 != nil {
-				logIt(LWARN, "s3 clip upload failed", map[string]string{"id": id, "error": e2.Error()})
-				allOK = false
-			}
-		}
-		// In buffer mode assembleClip uploads the clip and marks the row;
-		// elsewhere mark it once every expected artifact is up.
-		if allOK && !clipPending {
+		// Both modes produce the clip asynchronously (assembleClip in buffer
+		// mode, recordEventClipAsync in event mode): that path uploads it and
+		// marks the row, so only a snapshot-only row is marked here.
+		var clipPending = recordOn
+		// Mark the row once every expected artifact is up. A failure
+		// must reset the flag (assembleClip may already have marked it) or
+		// the hourly retry loop would never retry the missing snapshot.
+		if !allOK {
+			_ = dbResetUploaded(app.db, id)
+		} else if !clipPending {
 			_ = dbSetUploaded(app.db, id)
 		}
-	}(app, snap, clipPath, id, app.cfg.Record.Mode, snapOn, recordOn, src != "")
+	}(app, snap, id, snapOn, recordOn, src != "")
 	{
 		var title = "Detection: " + camName
 		var message = d.detType + " detected on " + camName
@@ -2623,8 +2726,10 @@ func collectDetectionWithID(app *App, camID string, camName string, src string, 
 	broadcastDetection(camID, camName, d.detType, bbox)
 	mqttPublishDetection(&d)
 	// Vision: async YOLO on the primary snapshot (never blocks clip/S3/push).
-	// Degraded-silent when the API is down (vision_error only).
-	if snapPath != "" {
+	// Degraded-silent when the API is down (vision_error only). A "NO SIGNAL"
+	// placeholder is never sent: it cannot contain a detection and only wastes
+	// a YOLO call.
+	if snapPath != "" && !primaryPlaceholder {
 		queueVisionForDetection(app, id, snapPath)
 	}
 	if clipBuf != nil {
@@ -2636,7 +2741,61 @@ func collectDetectionWithID(app *App, camID string, camName string, src string, 
 		clipAssembleAsync(app, clipBuf, id, clip, now, clipPinned)
 		clipPinned = false
 	}
+	if recordOn && app.cfg.Record.Mode != "buffer" && src != "" {
+		// Event mode: now that the row exists and the alert/UI/MQTT have been
+		// notified, record the clip in the background and persist its path.
+		recordEventClipAsync(app, src, clip, id)
+	}
 	return &d, nil
+}
+
+// recordEventClipAsync records one event-mode clip (no pre-roll buffer) in the
+// background. The detection row already exists: markClipPending makes the UI
+// show "assembling…" and the clip path is filled in once the file is durable.
+func recordEventClipAsync(app *App, src string, out string, detID string) {
+	if !clipJobStart() {
+		logIt(LWARN, "event clip skipped (shutting down)", map[string]string{"id": detID})
+		llmNoteReady(app, detID, llmNeedClip)
+		return
+	}
+	markClipPending(detID)
+	go func() {
+		defer clipJobDone()
+		defer unmarkClipPending(detID)
+		defer llmNoteReady(app, detID, llmNeedClip)
+		durSec := app.cfg.Record.PostDetection
+		if err := recordClipGo(src, durSec, out); err != nil {
+			logIt(LWARN, "event clip failed", map[string]string{"id": detID, "error": err.Error()})
+			_ = os.Remove(out)
+			return
+		}
+		if s, e := os.Stat(out); e != nil || s.Size() == 0 {
+			logIt(LWARN, "event clip empty", map[string]string{"id": detID})
+			_ = os.Remove(out)
+			return
+		}
+		// The detection may have been deleted while recording: don't leave an
+		// orphan file behind (reconciliation would only reclaim it much later).
+		if cur, derr := getDetection(app.db, detID); derr != nil {
+			logIt(LWARN, "event clip kept: detection lookup failed", map[string]string{"id": detID, "error": derr.Error()})
+		} else if cur == nil {
+			_ = os.Remove(out)
+			logIt(LINFO, "event clip discarded (detection deleted during recording)", map[string]string{"id": detID})
+			return
+		}
+		_ = dbSetClipPath(app.db, detID, out)
+		det, derr := getDetection(app.db, detID)
+		if derr != nil || det == nil {
+			return
+		}
+		_ = dbSetSize(app.db, detID, detectionSize(det))
+		mqttPublishDetection(det)
+		if s3UploadEnabled() {
+			if !s3RetryOne(app, det) {
+				logIt(LWARN, "s3 upload pending after event clip", map[string]string{"id": detID})
+			}
+		}
+	}()
 }
 
 // Bounds for continuous snapshot mode (count < 0): stop shooting when the
@@ -2822,19 +2981,48 @@ func pruneDeleteRow(app *App, id string) bool {
 // hourly disk guard must never delete (and walk S3) concurrently.
 var pruneMtx sync.Mutex
 
+// pruneOnvifEvents deletes raw ONVIF events older than cutoff and returns the
+// number removed.
+func pruneOnvifEvents(app *App, cutoff int64) int64 {
+	var res, err = app.db.db.Exec("DELETE FROM onvif_events WHERE created_at < ?", cutoff)
+	if err != nil {
+		logIt(LWARN, "onvif events prune failed", map[string]string{"error": err.Error()})
+		return 0
+	}
+	if res == nil {
+		return 0
+	}
+	n, _ := res.RowsAffected()
+	return n
+}
+
 func pruneOnce(app *App) {
 	pruneMtx.Lock()
 	defer pruneMtx.Unlock()
+	// Raw events have their own retention (default 30 days) so they cannot
+	// grow forever when recordings are kept forever.
+	var eventsCutoff int64
+	if app.cfg.Server.EventsRetentionDays > 0 {
+		eventsCutoff = time.Now().Add(-time.Duration(app.cfg.Server.EventsRetentionDays) * 24 * time.Hour).Unix()
+	}
 	// retention_days <= 0 means "keep forever": a zero cutoff would match every
 	// row and wipe the archive (plus its S3 objects) at boot and daily.
 	// The disk guard still runs below so "keep everything" cannot fill the
 	// disk until writes fail.
 	if app.cfg.Server.RetentionDays <= 0 {
-		logIt(LINFO, "prune skipped (retention_days <= 0 keeps everything)", nil)
+		logIt(LINFO, "recordings prune skipped (retention_days <= 0 keeps everything)", nil)
 		// Per-type windows ("keep this type for N days") are independent of the
 		// global keep-forever switch and must still be honoured.
 		pruneByType(app)
+		var evRemoved int64
+		if eventsCutoff > 0 {
+			evRemoved = pruneOnvifEvents(app, eventsCutoff)
+		}
+		if evRemoved > 0 {
+			logIt(LINFO, "onvif events pruned", map[string]string{"events_removed": strconv.FormatInt(evRemoved, 10), "events_retention_days": strconv.Itoa(app.cfg.Server.EventsRetentionDays)})
+		}
 		diskGuardPrune(app)
+		reconcileOrphans(app)
 		return
 	}
 	var cutoff = time.Now().Add(-time.Duration(app.cfg.Server.RetentionDays) * 24 * time.Hour).Unix()
@@ -2845,7 +3033,22 @@ func pruneOnce(app *App) {
 	// next boot pass) continues where this one stopped. The bound is applied
 	// in SQL so a huge backlog is never loaded into memory at once.
 	const maxPrunePerPass = 500
-	var old, err = listOldDetections(app.db, cutoff, maxPrunePerPass+1)
+	// Types with their own retention window are excluded from the global pass:
+	// pruneByType applies each window, whether it is shorter OR longer than
+	// retention_days. Without this, a person kept 30 days was deleted by the
+	// 7-day global pass before its per-type window could ever apply.
+	var perType []string
+	for t := range app.cfg.Record.RetentionByType {
+		perType = append(perType, t)
+	}
+	sort.Strings(perType)
+	var old []Detection
+	var err error
+	if len(perType) > 0 {
+		old, err = listOldDetectionsExcluding(app.db, cutoff, perType, maxPrunePerPass+1)
+	} else {
+		old, err = listOldDetections(app.db, cutoff, maxPrunePerPass+1)
+	}
 	if err != nil {
 		logIt(LERR, "prune query failed", map[string]string{"error": err.Error()})
 		old = nil
@@ -2864,22 +3067,23 @@ func pruneOnce(app *App) {
 		}
 		deleteDetectionFiles(app, &d)
 	}
-	// prune old raw ONVIF events as well
-	var res, _ = app.db.db.Exec("DELETE FROM onvif_events WHERE created_at < ?", cutoff)
-	var evRemoved int64 = 0
-	if res != nil {
-		evRemoved, _ = res.RowsAffected()
+	// prune old raw ONVIF events as well (dedicated retention; 0 = keep forever)
+	var evRemoved int64
+	if eventsCutoff > 0 {
+		evRemoved = pruneOnvifEvents(app, eventsCutoff)
 	}
 	pruneEmptyDirs(app.cfg.Server.DataDir + "/detections")
 	logIt(LINFO, "prune pass complete", map[string]string{"retention_days": strconv.Itoa(app.cfg.Server.RetentionDays), "removed": strconv.Itoa(len(old)), "events_removed": strconv.FormatInt(evRemoved, 10)})
 	pruneByType(app)
 	diskGuardPrune(app)
+	reconcileOrphans(app)
 }
 
 // pruneByType enforces record.retention_by_type overrides: for each type with
 // a custom window, unlocked rows ended before now-window are deleted
-// (DB-first, bounded per type per pass). Types absent from the map, or longer
-// than the global retention, are already covered by the global pass.
+// (DB-first, bounded per type per pass). Types absent from the map follow the
+// global retention; the global pass explicitly excludes types present here so
+// a longer per-type window is not cut short by retention_days.
 func pruneByType(app *App) {
 	if len(app.cfg.Record.RetentionByType) == 0 {
 		return
@@ -2919,20 +3123,134 @@ func pruneByType(app *App) {
 	}
 }
 
-// recordingsSizeBytes walks data_dir/detections (clips + snapshots) and
-// returns the total size of the regular files found.
+// recordingsSizeBytes walks data_dir/detections and data_dir/manual (clips +
+// snapshots) and returns the total size of the regular files found. Manual
+// recordings count toward storage.max_size_gb too: they used to exceed the
+// budget silently because only detections/ was walked.
 func recordingsSizeBytes(app *App) int64 {
 	var total int64
-	_ = filepath.WalkDir(app.cfg.Server.DataDir+"/detections", func(_ string, de fs.DirEntry, err error) error {
-		if err != nil || de.IsDir() {
+	for _, root := range []string{app.cfg.Server.DataDir + "/detections", app.cfg.Server.DataDir + "/manual"} {
+		_ = filepath.WalkDir(root, func(_ string, de fs.DirEntry, err error) error {
+			if err != nil || de.IsDir() {
+				return nil
+			}
+			if info, ierr := de.Info(); ierr == nil && info.Mode().IsRegular() {
+				total += info.Size()
+			}
 			return nil
-		}
-		if info, ierr := de.Info(); ierr == nil && info.Mode().IsRegular() {
-			total += info.Size()
-		}
-		return nil
-	})
+		})
+	}
 	return total
+}
+
+// orphanGrace protects files that were just written but not yet linked in the
+// DB (snapshot burst appending paths, clip being renamed into place).
+const orphanGrace = 24 * time.Hour
+
+// mediaRelKey reduces a media path to its part under data_dir
+// ("detections/..." or "manual/..."). Rows store paths built from
+// server.data_dir as it was spelled at the time ("./data", "/app/data", ...):
+// comparing full paths would flag every file as an orphan after data_dir is
+// re-spelled or the archive moved, and delete the whole archive.
+func mediaRelKey(p string) string {
+	var c = "/" + filepath.ToSlash(filepath.Clean(p))
+	for _, root := range []string{"/detections/", "/manual/"} {
+		if i := strings.LastIndex(c, root); i >= 0 {
+			return c[i+1:]
+		}
+	}
+	return ""
+}
+
+// reconcileOrphans removes media files that no detection row references and
+// that are older than orphanGrace. Purging otherwise starts from DB rows, so a
+// crash between row and file deletion (or a row deleted mid-burst) left files
+// that were never reclaimed but still counted toward max_size_gb.
+func reconcileOrphans(app *App) {
+	if app == nil || app.db == nil || app.db.db == nil {
+		return
+	}
+	var referenced = map[string]bool{}
+	rows, err := app.db.db.Query("SELECT COALESCE(snapshot_path,''), COALESCE(clip_path,''), COALESCE(extra_snapshots,'') FROM detections")
+	if err != nil {
+		logIt(LWARN, "orphan scan failed", map[string]string{"error": err.Error()})
+		return
+	}
+	var add = func(p string) {
+		if k := mediaRelKey(p); k != "" {
+			referenced[k] = true
+		}
+	}
+	for rows.Next() {
+		var snap, clip, extra string
+		if serr := rows.Scan(&snap, &clip, &extra); serr != nil {
+			rows.Close()
+			logIt(LWARN, "orphan scan failed", map[string]string{"error": serr.Error()})
+			return
+		}
+		add(snap)
+		add(clip)
+		for _, p := range strings.Split(extra, ",") {
+			add(p)
+		}
+	}
+	rows.Close()
+	if rerr := rows.Err(); rerr != nil {
+		logIt(LWARN, "orphan scan failed", map[string]string{"error": rerr.Error()})
+		return
+	}
+	// Collect candidates first: if the DB references files but none of them
+	// is found on disk, the paths do not line up (data_dir moved, DB restored
+	// from elsewhere) and nothing is deleted.
+	type orphan struct {
+		path string
+		size int64
+	}
+	var candidates []orphan
+	var matched int
+	var roots = []string{app.cfg.Server.DataDir + "/detections", app.cfg.Server.DataDir + "/manual"}
+	for _, root := range roots {
+		_ = filepath.WalkDir(root, func(p string, de fs.DirEntry, werr error) error {
+			if werr != nil || de.IsDir() {
+				return nil
+			}
+			if referenced[mediaRelKey(p)] {
+				matched++
+				return nil
+			}
+			info, ierr := de.Info()
+			if ierr != nil || !info.Mode().IsRegular() {
+				return nil
+			}
+			if time.Since(info.ModTime()) < orphanGrace {
+				return nil
+			}
+			candidates = append(candidates, orphan{p, info.Size()})
+			return nil
+		})
+	}
+	if len(candidates) == 0 {
+		return
+	}
+	if len(referenced) > 0 && matched == 0 {
+		logIt(LWARN, "orphan reconciliation skipped: no DB path matches a file on disk", map[string]string{"candidates": strconv.Itoa(len(candidates))})
+		return
+	}
+	var removed int
+	var freed int64
+	for _, o := range candidates {
+		if os.Remove(o.path) == nil {
+			removed++
+			freed += o.size
+			logIt(LDEBUG, "orphan file reclaimed", map[string]string{"path": o.path})
+		}
+	}
+	for _, root := range roots {
+		pruneEmptyDirs(root)
+	}
+	if removed > 0 {
+		logIt(LINFO, "orphan reconciliation complete", map[string]string{"files": strconv.Itoa(removed), "freed_mb": strconv.FormatInt(freed/1e6, 10)})
+	}
 }
 
 // diskGuardPrune enforces storage.max_disk_pct / min_free_gb (filesystem of
@@ -3010,6 +3328,7 @@ func diskGuardPrune(app *App) {
 		removed++
 	}
 	pruneEmptyDirs(app.cfg.Server.DataDir + "/detections")
+	pruneEmptyDirs(app.cfg.Server.DataDir + "/manual")
 	var fields = map[string]string{"reason": reason, "removed": strconv.Itoa(removed), "freed_mb": strconv.FormatInt(freed/1e6, 10)}
 	if maxSize > 0 {
 		fields["recordings_gb"] = strconv.FormatFloat(float64(recBytes)/1e9, 'f', 2, 64)
@@ -3053,20 +3372,9 @@ func startPruneLoop(app *App) {
 	}()
 }
 
-// listOldDetectionsByType is listOldDetections restricted to one detection
-// type (for record.retention_by_type overrides).
-// limit <= 0 means no limit.
-func listOldDetectionsByType(store *DB, cutoff int64, dtype string, limit int) ([]Detection, error) {
+// scanDetectionRows drains a detections cursor into []Detection.
+func scanDetectionRows(rs *sql.Rows) ([]Detection, error) {
 	var out []Detection
-	var q = "SELECT id, camera_id, name, det_type, confidence, started_at, ended_at, snapshot_path, clip_path, extra_snapshots, locked FROM detections WHERE ended_at < ? AND det_type = ? AND (locked IS NULL OR locked=0) ORDER BY ended_at ASC LIMIT ?"
-	if limit <= 0 {
-		limit = -1 // SQLite: negative LIMIT = unbounded
-	}
-	var rs, e = store.db.Query(q, cutoff, dtype, limit)
-	if e != nil {
-		return nil, e
-	}
-	defer rs.Close()
 	for rs.Next() {
 		var d Detection
 		var locked sql.NullInt64
@@ -3088,36 +3396,49 @@ func listOldDetectionsByType(store *DB, cutoff int64, dtype string, limit int) (
 	return out, nil
 }
 
-// listOldDetections returns up to limit rows ended before cutoff, oldest
-// first, excluding locked recordings. limit <= 0 means no limit.
-func listOldDetections(store *DB, cutoff int64, limit int) ([]Detection, error) {
-	var out []Detection
-	var q = "SELECT id, camera_id, name, det_type, confidence, started_at, ended_at, snapshot_path, clip_path, extra_snapshots, locked FROM detections WHERE ended_at < ? AND (locked IS NULL OR locked=0) ORDER BY ended_at ASC LIMIT ?"
+// listOldDetectionsByType is listOldDetections restricted to one detection
+// type (for record.retention_by_type overrides).
+// limit <= 0 means no limit.
+func listOldDetectionsByType(store *DB, cutoff int64, dtype string, limit int) ([]Detection, error) {
+	var q = "SELECT id, camera_id, name, det_type, confidence, started_at, ended_at, snapshot_path, clip_path, extra_snapshots, locked FROM detections WHERE ended_at < ? AND det_type = ? AND (locked IS NULL OR locked=0) ORDER BY ended_at ASC LIMIT ?"
 	if limit <= 0 {
 		limit = -1 // SQLite: negative LIMIT = unbounded
 	}
-	var rs, e = store.db.Query(q, cutoff, limit)
+	rs, e := store.db.Query(q, cutoff, dtype, limit)
 	if e != nil {
 		return nil, e
 	}
 	defer rs.Close()
-	for rs.Next() {
-		var d Detection
-		var locked sql.NullInt64
-		var extra sql.NullString
-		if serr := rs.Scan(&d.id, &d.cameraID, &d.camName, &d.detType, &d.confidence, &d.startedAt, &d.endedAt, &d.snapshotPath, &d.clipPath, &extra, &locked); serr != nil {
-			return nil, serr
+	return scanDetectionRows(rs)
+}
+
+// listOldDetections returns up to limit rows ended before cutoff, oldest
+// first, excluding locked recordings. limit <= 0 means no limit.
+func listOldDetections(store *DB, cutoff int64, limit int) ([]Detection, error) {
+	return listOldDetectionsExcluding(store, cutoff, nil, limit)
+}
+
+// listOldDetectionsExcluding is listOldDetections with det_type NOT IN
+// exclude. The global retention pass uses it so types with their own
+// retention_by_type window are only pruned by pruneByType.
+func listOldDetectionsExcluding(store *DB, cutoff int64, exclude []string, limit int) ([]Detection, error) {
+	var q = "SELECT id, camera_id, name, det_type, confidence, started_at, ended_at, snapshot_path, clip_path, extra_snapshots, locked FROM detections WHERE ended_at < ? AND (locked IS NULL OR locked=0)"
+	var args = []any{cutoff}
+	if len(exclude) > 0 {
+		q += " AND det_type NOT IN (" + strings.TrimSuffix(strings.Repeat("?,", len(exclude)), ",") + ")"
+		for _, t := range exclude {
+			args = append(args, t)
 		}
-		if extra.Valid {
-			d.extraSnap = extra.String
-		}
-		if locked.Valid && locked.Int64 != 0 {
-			d.locked = 1
-		}
-		out = append(out, d)
 	}
-	if rerr := rs.Err(); rerr != nil {
-		return nil, rerr
+	q += " ORDER BY ended_at ASC LIMIT ?"
+	if limit <= 0 {
+		limit = -1 // SQLite: negative LIMIT = unbounded
 	}
-	return out, nil
+	args = append(args, limit)
+	rs, e := store.db.Query(q, args...)
+	if e != nil {
+		return nil, e
+	}
+	defer rs.Close()
+	return scanDetectionRows(rs)
 }

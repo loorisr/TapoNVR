@@ -1,8 +1,8 @@
 package main
 
 import (
+	"database/sql"
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"slices"
 	"strconv"
@@ -150,18 +150,11 @@ func handleCameraDetection(app *App, w http.ResponseWriter, r *http.Request, pat
 		return
 	}
 	var camID = seg[3]
-	idx := -1
-	for i := range app.cfg.Cameras {
-		if fmt.Sprintf("cam%d", i) == camID {
-			idx = i
-			break
-		}
-	}
-	if idx < 0 {
+	cam, idx := cameraByID(app, camID)
+	if idx < 0 || cam == nil {
 		writeJSON(w, 404, "{\"error\":\"no such camera\"}")
 		return
 	}
-	cam := &app.cfg.Cameras[idx]
 	if r.Method == "GET" {
 		var body = "{" + kv("id", camID) +
 			"," + kv("source", camDetectionSource(app.cfg, cam)) +
@@ -187,13 +180,12 @@ func handleCameraDetection(app *App, w http.ResponseWriter, r *http.Request, pat
 		writeJSON(w, 400, "{\"error\":\"bad json\"}")
 		return
 	}
+	var newSource *string
 	if body.Source != nil {
 		s := strings.ToLower(strings.TrimSpace(*body.Source))
 		switch s {
 		case "onvif", "rtsp", "both", "off":
-			camOverrideMtx.Lock()
-			cam.DetectionSource = s
-			camOverrideMtx.Unlock()
+			newSource = &s
 		default:
 			writeJSON(w, 400, "{\"error\":\"source must be onvif|rtsp|both|off\"}")
 			return
@@ -205,7 +197,6 @@ func handleCameraDetection(app *App, w http.ResponseWriter, r *http.Request, pat
 			writeJSON(w, 400, "{\"error\":\"debounce_s must be 0..3600\"}")
 			return
 		}
-		setCamDebounce(camID, v)
 	}
 	if body.HoldS != nil {
 		v := *body.HoldS
@@ -213,7 +204,37 @@ func handleCameraDetection(app *App, w http.ResponseWriter, r *http.Request, pat
 			writeJSON(w, 400, "{\"error\":\"hold_s must be 1..60\"}")
 			return
 		}
-		setCamHold(camID, v)
+	}
+	// All inputs validated: apply atomically enough that a rejected request
+	// leaves no half-applied runtime change.
+	if newSource != nil {
+		camOverrideMtx.Lock()
+		cam.DetectionSource = *newSource
+		camOverrideMtx.Unlock()
+	}
+	if body.DebounceS != nil {
+		setCamDebounce(camID, *body.DebounceS)
+	}
+	if body.HoldS != nil {
+		setCamHold(camID, *body.HoldS)
+	}
+	// Persist the effective tuning so it survives a restart. NULL means
+	// inherit the global default (no runtime override).
+	var dbDebounce, dbHold sql.NullInt64
+	if camDebounceOverridden(camID) {
+		dbDebounce = sql.NullInt64{Int64: int64(getCamDebounce(camID, camDebounceS(app.cfg, cam))), Valid: true}
+	}
+	if camHoldOverridden(camID) {
+		dbHold = sql.NullInt64{Int64: int64(getCamHold(camID, camHoldS(app.cfg, cam))), Valid: true}
+	}
+	var dbSource string
+	if newSource != nil {
+		dbSource = *newSource
+	}
+	if err := dbSaveCameraOverride(app.db, camID, dbSource, dbDebounce, dbHold); err != nil {
+		logIt(LWARN, "camera detection persist failed", map[string]string{"camera": cam.Name, "error": err.Error()})
+	} else if err := dbSetCameraOverrideBaseline(app.db, camID, camYAMLBaselineFor(camID)); err != nil {
+		logIt(LWARN, "camera detection persist failed", map[string]string{"camera": cam.Name, "error": err.Error()})
 	}
 	logIt(LINFO, "camera detection tuning updated", map[string]string{"camera": cam.Name, "id": camID})
 	var out = "{" + kv("id", camID) +

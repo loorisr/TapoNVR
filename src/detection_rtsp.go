@@ -844,22 +844,25 @@ func (s *seiRTPDepacketizer) decode(payload []byte) [][]byte {
 			return nil
 		}
 		return s.stap(payload, 3)
-	case 26, 27: // MTAP16/MTAP24: [size u16][NAL][DON u8][TS offset 2|3]
-		var off = 2
+	case 26, 27: // MTAP16/24 (RFC 6184 5.7.2): [DONB u16] then per unit
+		// [size u16][DOND u8][TS offset 2|3][NAL]
+		var tsOff = 2
 		if payload[0]&0x1F == 27 {
-			off = 3
+			tsOff = 3
 		}
 		var out [][]byte
-		for i := 1; i+3 <= len(payload); {
+		for i := 3; i+2 <= len(payload); {
 			var n = int(payload[i])<<8 | int(payload[i+1])
 			i += 2
-			if n == 0 || i+n > len(payload) {
+			// size, DONB (1 byte), timestamp offset, then the NAL unit.
+			if n == 0 || i+1+tsOff+n > len(payload) {
 				break
 			}
-			if payload[i]&0x1F == 6 {
-				out = append(out, payload[i:i+n])
+			var nalStart = i + 1 + tsOff
+			if payload[nalStart]&0x1F == 6 {
+				out = append(out, payload[nalStart:nalStart+n])
 			}
-			i += n + 1 + off // NAL + DONB + TS offset
+			i = nalStart + n
 		}
 		return out
 	case 28: // FU-A: [indicator][header][fragments...]

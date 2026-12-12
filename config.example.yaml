@@ -3,12 +3,18 @@ server:
   port: 8971
   # No TLS in the app by design: terminate TLS at a reverse proxy (Caddy/Nginx)
   # and forward plain HTTP to 127.0.0.1:8971 with X-Forwarded-For/Proto set.
-  # Pass Basic auth through untouched; the session cookie is SameSite=Lax.
+  # Pass Basic auth through untouched (the app uses Basic auth only, no session
+  # cookie).
   data_dir: ./data
   # Days of recordings to keep. Older detections (files + DB rows + S3 objects)
   # are pruned at startup and then once a day. Use 0 (or a negative value) to
   # keep everything and never prune - 0 does NOT mean "delete everything".
   retention_days: 7
+  # Raw ONVIF events (the detection log) are pruned independently of
+  # recordings. Default 30; 0 keeps them forever. Useful with
+  # retention_days: 0 (recordings kept forever) so the event table cannot grow
+  # without bound. Example: events_retention_days: 30
+  events_retention_days: 30
   # REQUIRED for motion detection: an HTTP URL the cameras can reach and POST
   # ONVIF motion notifications to (the "webhook"). Must be plain HTTP (Tapo
   # cameras do not support HTTPS webhooks) and reachable from every camera —
@@ -47,6 +53,12 @@ stream:
   # no public STUN contacted). Remote/NAT setups may add e.g.
   # ice_servers: ["stun:stun.example.com:3478"]
   # ice_servers: []
+  # WebRTC UDP port (default 8555). Behind Docker bridge networking also set
+  # candidates to the host LAN address, otherwise go2rtc advertises its
+  # unreachable container IP and the UI falls back to MSE (also update the
+  # published 8555/tcp+udp mapping in docker-compose.yml if you change it):
+  # webrtc_port: 8555
+  # webrtc_candidates: ["192.168.1.10:8555"]
 
 record:
   mode: buffer
@@ -112,6 +124,9 @@ alerts:
     enabled: false
     app_token: APPTOKEN
     user_key: USERKEY
+    # Minimum seconds between two notifications for the same camera+type
+    # (per-key throttle: a motion alert never blocks a person promotion or
+    # another camera). 0 = no throttle.
     min_interval_s: 30
     # Re-arm on absence: after a notification for a camera+type, no new one
     # until that camera has gone rearm_s seconds without any event of that

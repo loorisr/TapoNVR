@@ -73,7 +73,22 @@ func writeGo2rtcConfig(app *App) (string, error) {
 	// proxy path above remains gated by authOK.
 	sb.WriteString("rtsp:\n  listen: \"127.0.0.1:" + strconv.Itoa(app.cfg.Stream.RtspPort) + "\"\n")
 	sb.WriteString("webrtc:\n  enabled: true\n")
-	sb.WriteString("  listen: :8555\n")
+	sb.WriteString("  listen: :" + strconv.Itoa(app.cfg.Stream.WebRTCPort) + "\n")
+	// Candidates matter behind Docker bridge networking: without them go2rtc
+	// advertises the container IP (172.x), unreachable from the LAN, and the
+	// browser falls back to higher-latency MSE.
+	if len(app.cfg.Stream.WebRTCCandidates) > 0 {
+		sb.WriteString("  candidates:\n")
+		for _, c := range app.cfg.Stream.WebRTCCandidates {
+			c = strings.TrimSpace(c)
+			if c == "" {
+				continue
+			}
+			var esc = strings.ReplaceAll(c, "\\", "\\\\")
+			esc = strings.ReplaceAll(esc, "\"", "\\\"")
+			sb.WriteString("    - \"" + esc + "\"\n")
+		}
+	}
 	// ICE servers are opt-in (stream.ice_servers, empty by default): no public
 	// STUN is contacted unless configured, so there is no IP leak and isolated
 	// LANs don't stall on unreachable Google servers.
@@ -183,9 +198,6 @@ func resolveGo2rtc(bin string) string {
 	}
 	if p, err := validateGo2rtcPath(bin); err == nil {
 		return p
-	}
-	if strings.Contains(bin, "/") {
-		return bin
 	}
 	return bin
 }

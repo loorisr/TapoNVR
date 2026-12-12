@@ -24,6 +24,52 @@ func initApp(cfg *Config, store *DB) App {
 	return a
 }
 
+// ---------------- runtime state persistence ----------------
+
+// toggleYAML remembers each switch's YAML default (registered by initToggle).
+// It is persisted next to the runtime value so a later edit of config.yaml
+// wins over a stale runtime choice: the DB only overrides the YAML value it
+// was made against.
+var toggleYAMLMtx sync.Mutex
+var toggleYAML = map[string]bool{}
+
+// persistToggle stores a runtime switch change so it survives a restart. The
+// DB is optional (tests and early boot run without one).
+func persistToggle(key string, b bool) {
+	var db = appDB
+	if db == nil {
+		return
+	}
+	if err := dbSetRuntimeBool(db, key, b); err != nil {
+		logIt(LWARN, "runtime toggle persist failed", map[string]string{"key": key, "error": err.Error()})
+		return
+	}
+	toggleYAMLMtx.Lock()
+	def, known := toggleYAML[key]
+	toggleYAMLMtx.Unlock()
+	if known {
+		if err := dbSetRuntimeBool(db, key+".yaml", def); err != nil {
+			logIt(LWARN, "runtime toggle persist failed", map[string]string{"key": key, "error": err.Error()})
+		}
+	}
+}
+
+// initToggle applies the persisted runtime value when it was set against the
+// current YAML default, else the YAML default (config.yaml was edited since:
+// the file wins). The effective value is then persisted with its baseline.
+func initToggle(key string, def bool, set func(bool)) {
+	toggleYAMLMtx.Lock()
+	toggleYAML[key] = def
+	toggleYAMLMtx.Unlock()
+	v, ok := dbGetRuntimeBool(appDB, key)
+	base, bok := dbGetRuntimeBool(appDB, key+".yaml")
+	if ok && bok && base == def {
+		set(v)
+		return
+	}
+	set(def)
+}
+
 // ---------------- detect: global on/off toggle ----------------
 
 // detectionMtx guards the global record-detections switch.
@@ -43,6 +89,7 @@ func setDetectionEnabled(b bool) {
 	detectionMtx.Lock()
 	detectionOn = b
 	detectionMtx.Unlock()
+	persistToggle("detection", b)
 	mqttPublishState()
 }
 
@@ -63,6 +110,7 @@ func setRecordingEnabled(b bool) {
 	recordingMtx.Lock()
 	recordingOn = b
 	recordingMtx.Unlock()
+	persistToggle("recording", b)
 	mqttPublishState()
 }
 
@@ -85,6 +133,7 @@ func setS3UploadEnabled(b bool) {
 	s3Mtx.Lock()
 	s3On = b
 	s3Mtx.Unlock()
+	persistToggle("s3", b)
 	mqttPublishState()
 }
 
@@ -102,6 +151,7 @@ func setSnapshotsEnabled(b bool) {
 	snapMtx.Lock()
 	snapOn = b
 	snapMtx.Unlock()
+	persistToggle("snapshots", b)
 	mqttPublishState()
 }
 
@@ -119,6 +169,7 @@ func setPushoverEnabled(b bool) {
 	pushMtx.Lock()
 	pushOn = b
 	pushMtx.Unlock()
+	persistToggle("pushover", b)
 	mqttPublishState()
 }
 

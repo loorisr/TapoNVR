@@ -55,6 +55,7 @@ func setLLMEnabled(b bool) {
 	llmMtx.Lock()
 	llmOn = b
 	llmMtx.Unlock()
+	persistToggle("llm", b)
 	mqttPublishState()
 }
 

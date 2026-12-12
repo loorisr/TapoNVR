@@ -18,9 +18,9 @@ import (
 type AuthCfg struct {
 	Username string `yaml:"username"`
 	Password string `yaml:"password"`
-	// Disabled explicitly allows open UI when password is empty (for
-	// reverse-proxy setups). Empty password without this flag still
-	// opens auth for backward compat but logs a warning.
+	// Disabled explicitly allows an open UI when password is empty (for
+	// reverse-proxy setups). An empty password without this flag is a hard
+	// startup error: the server refuses to expose an unauthenticated UI.
 	Disabled bool `yaml:"disabled"`
 }
 
@@ -29,7 +29,11 @@ type ServerCfg struct {
 	Port          int    `yaml:"port"`
 	DataDir       string `yaml:"data_dir"`
 	RetentionDays int    `yaml:"retention_days"`
-	WebUIDir      string `yaml:"webui_dir"`
+	// EventsRetentionDays prunes raw onvif_events independently of recordings.
+	// 0 keeps them forever; default 30 prevents the raw-event table growing
+	// without bound when server.retention_days is 0 (keep recordings forever).
+	EventsRetentionDays int    `yaml:"events_retention_days"`
+	WebUIDir            string `yaml:"webui_dir"`
 	// OnvifNotifyURL is the externally-reachable URL the cameras POST ONVIF
 	// notifications to (used for the WS-Base Subscribe detection path). If unset,
 	// a private IPv4 on server.port is derived automatically. The webhook path
@@ -63,6 +67,12 @@ type StreamCfg struct {
 	// suffice locally and no public STUN is contacted (no IP leak, works on
 	// isolated LANs). Remote/NAT setups may add STUN/TURN here.
 	IceServers []string `yaml:"ice_servers"`
+	// WebRTCPort is go2rtc's WebRTC UDP listen port (default 8555).
+	WebRTCPort int `yaml:"webrtc_port"`
+	// WebRTCCandidates advertises reachable candidate addresses to clients
+	// (e.g. ["192.168.1.10:8555"]). Required behind Docker bridge networking:
+	// go2rtc otherwise announces its container IP, unreachable from the LAN.
+	WebRTCCandidates []string `yaml:"webrtc_candidates"`
 }
 
 type SnapshotsCfg struct {
@@ -557,12 +567,14 @@ func configDefaults(c *Config) {
 	c.Server.Port = 8971
 	c.Server.DataDir = "./data"
 	c.Server.RetentionDays = 7
+	c.Server.EventsRetentionDays = 30
 	c.Server.WebUIDir = "webui/dist"
 	c.Server.LogLevel = "info"
 	c.Server.Auth.Username = "admin"
 	c.Server.Auth.Password = "changeme"
 	c.Stream.Port = 18884
 	c.Stream.RtspPort = 8554
+	c.Stream.WebRTCPort = 8555
 	c.Stream.Go2rtcLogLevel = "warn"
 	c.Stream.Go2rtcPath = "/usr/bin/go2rtc"
 	c.Record.Mode = "buffer"
@@ -661,7 +673,8 @@ func redactNotifyURL(u string) string {
 // store, "/tmp" is world-readable and ephemeral, and an empty data_dir leaves
 // the DB and detections with nowhere safe to live. An empty buffer_dir is the
 // default (a RAM-backed directory is derived at runtime) and stays allowed.
-func validateDataDirs(c *Config) {
+func validateDataDirs(c *Config) error {
+	var firstErr error
 	var check = func(label, d string, allowEmpty bool) {
 		var t = strings.TrimSpace(d)
 		if t == "" {
@@ -672,11 +685,15 @@ func validateDataDirs(c *Config) {
 		}
 		switch filepath.Clean(t) {
 		case "/", "/tmp", "/dev":
+			if firstErr == nil {
+				firstErr = fmt.Errorf("%s must not point at %s (unsafe: refusing to start)", label, filepath.Clean(t))
+			}
 			configWarn("config: "+label+" must not point at "+filepath.Clean(t)+" (unsafe)", map[string]string{"value": d})
 		}
 	}
 	check("server.data_dir", c.Server.DataDir, false)
 	check("record.buffer_dir", c.Record.BufferDir, true)
+	return firstErr
 }
 
 // validateConfig warns about incoherent configs at startup: duplicate camera
@@ -709,6 +726,10 @@ func validateConfig(c *Config) {
 	if c.Stream.Port < 0 || c.Stream.Port > 65535 || c.Stream.RtspPort < 0 || c.Stream.RtspPort > 65535 {
 		configWarn("config: stream port out of range 0..65535", nil)
 	}
+	if c.Stream.WebRTCPort < 1 || c.Stream.WebRTCPort > 65535 {
+		configWarn("config: stream.webrtc_port out of range 1..65535, using 8555", map[string]string{"value": strconv.Itoa(c.Stream.WebRTCPort)})
+		c.Stream.WebRTCPort = 8555
+	}
 	if c.Storage.MaxDiskPct < 0 || (c.Storage.MaxDiskPct > 0 && c.Storage.MaxDiskPct < 10) {
 		configWarn("config: storage.max_disk_pct must be 0 (off) or 10..99, disabled", nil)
 		c.Storage.MaxDiskPct = 0
@@ -740,7 +761,6 @@ func validateConfig(c *Config) {
 	if u := strings.TrimSpace(c.Server.OnvifNotifyURL); u != "" && !(strings.HasPrefix(u, "http://") || strings.HasPrefix(u, "https://")) {
 		configWarn("config: server.onvif_notify_url should be an http(s) URL reachable from the cameras", map[string]string{"value": redactNotifyURL(u)})
 	}
-	validateDataDirs(c)
 }
 
 // quietConfigLogs suppresses config WARN emission (healthcheck probes call
@@ -768,6 +788,25 @@ func loadConfig(path string) (*Config, error) {
 	if derr := dec.Decode(&c); derr != nil {
 		return nil, derr
 	}
+	// Record mode is a closed set: anything but buffer/event used to fall
+	// through to the event recorder silently (no pre-roll, delayed alerts).
+	switch strings.ToLower(strings.TrimSpace(c.Record.Mode)) {
+	case "buffer":
+		c.Record.Mode = "buffer"
+	case "event":
+		c.Record.Mode = "event"
+	default:
+		configWarn("config clamped: record.mode must be buffer|event, using buffer", map[string]string{"value": c.Record.Mode})
+		c.Record.Mode = "buffer"
+	}
+	if c.Server.Port < 1 || c.Server.Port > 65535 {
+		configWarn("config clamped: server.port out of range 1..65535, using 8971", map[string]string{"value": strconv.Itoa(c.Server.Port)})
+		c.Server.Port = 8971
+	}
+	if c.Mqtt.Port < 1 || c.Mqtt.Port > 65535 {
+		configWarn("config clamped: mqtt.port out of range 1..65535, using 1883", map[string]string{"value": strconv.Itoa(c.Mqtt.Port)})
+		c.Mqtt.Port = 1883
+	}
 	// Clamp record windows: zero/negative values would yield degenerate ring
 	// sizes and clip windows (maxSeg<=0, negative durations).
 	if c.Record.PreDetection < 0 {
@@ -781,6 +820,10 @@ func loadConfig(path string) (*Config, error) {
 	if c.Server.RetentionDays < 0 {
 		configWarn("config clamped: server.retention_days < 0, using 0 (never prune)", nil)
 		c.Server.RetentionDays = 0
+	}
+	if c.Server.EventsRetentionDays < 0 {
+		configWarn("config clamped: server.events_retention_days < 0, using 0 (keep events forever)", nil)
+		c.Server.EventsRetentionDays = 0
 	}
 	// Per-type retention: normalize keys, drop unknown labels and negatives
 	// (both fall back to the global retention with a warning).
@@ -886,6 +929,9 @@ func loadConfig(path string) (*Config, error) {
 	}
 	c.Vision.URL = strings.TrimSuffix(strings.TrimSpace(c.Vision.URL), "/")
 	clampLLMConfig(&c.LLM)
+	if strings.TrimSpace(c.Server.Auth.Password) == "" && !c.Server.Auth.Disabled {
+		return nil, fmt.Errorf("server.auth.password is empty and server.auth.disabled is not true: refusing to start with an unauthenticated UI/API (set a password or explicitly set server.auth.disabled: true)")
+	}
 	// Clamp the go2rtc log level now (not just warn): the generated go2rtc
 	// config carries it verbatim. validateConfig re-clamps for configs that
 	// bypass loadConfig.
@@ -951,6 +997,9 @@ func loadConfig(path string) (*Config, error) {
 		logMin = LERR
 	default: // info (and empty)
 		logMin = LINFO
+	}
+	if err := validateDataDirs(&c); err != nil {
+		return nil, err
 	}
 	validateConfig(&c)
 	return &c, nil

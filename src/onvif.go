@@ -20,6 +20,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 )
 
 // ---------------- onvif: raw SOAP client (stdlib only) -------
@@ -662,6 +663,53 @@ func onvifPullOnce(uri string, cam *CameraCfg) ([]byte, error) {
 	return raw, nil
 }
 
+// onvifTopicWords tokenizes an ONVIF topic into whole words (lower-cased) and
+// the concatenation of adjacent word pairs. Splitting on separators and
+// CamelCase boundaries makes matching exact: "GeoLocation" no longer matches
+// "cat", "Watchdog" no longer matches "dog" and "BusyState" no longer matches
+// "bus". Pairs keep compound detector names ("RegionEnter",
+// "FieldDetector", "ObjectsInside") matchable without substring false
+// positives.
+func onvifTopicWords(topic string) map[string]bool {
+	var out = map[string]bool{}
+	var words []string
+	var cur []rune
+	var flush = func() {
+		if len(cur) > 0 {
+			words = append(words, strings.ToLower(string(cur)))
+			cur = cur[:0]
+		}
+	}
+	var runes = []rune(topic)
+	for i, r := range runes {
+		if !unicode.IsLetter(r) && !unicode.IsDigit(r) {
+			flush()
+			continue
+		}
+		// CamelCase boundary: lower/digit followed by an upper-case rune.
+		if unicode.IsUpper(r) && len(cur) > 0 {
+			var prev = cur[len(cur)-1]
+			var nextLower bool
+			if i+1 < len(runes) {
+				nextLower = unicode.IsLower(runes[i+1])
+			}
+			// "TPSmartEvent": split before the last capital of an acronym.
+			if unicode.IsLower(prev) || unicode.IsDigit(prev) || (unicode.IsUpper(prev) && nextLower) {
+				flush()
+			}
+		}
+		cur = append(cur, r)
+	}
+	flush()
+	for _, w := range words {
+		out[w] = true
+	}
+	for i := 0; i+1 < len(words); i++ {
+		out[words[i]+words[i+1]] = true
+	}
+	return out
+}
+
 // onvifTopicType maps an ONVIF event topic (last path element or key segment)
 // to a detection type: motion / person / vehicle / pet, or "other" for a
 // recognized detection topic we have no better label for.
@@ -669,17 +717,21 @@ func onvifPullOnce(uri string, cam *CameraCfg) ([]byte, error) {
 // It returns "" for anything that is NOT a detection (tamper alarms, SD-card
 // events, relay/trigger topics, ...): those must not create recordings.
 func onvifTopicType(topic string) string {
-	var t = strings.ToLower(topic)
-	if t == "" {
+	if strings.TrimSpace(topic) == "" {
 		return ""
 	}
+	var words = onvifTopicWords(topic)
 	var keys = []struct{ key, kind string }{
 		{"person", "person"}, {"people", "person"}, {"human", "person"},
 		{"vehicle", "vehicle"}, {"automobile", "vehicle"}, {"truck", "vehicle"},
 		{"bus", "vehicle"}, {"bicycle", "vehicle"}, {"motorbike", "vehicle"},
+		{"motorcycle", "vehicle"}, {"car", "vehicle"},
+		// Whole-word matching lost the plural forms substring matching had.
+		{"persons", "person"}, {"humans", "person"}, {"vehicles", "vehicle"}, {"cars", "vehicle"},
 		{"pet", "pet"}, {"dog", "pet"}, {"cat", "pet"}, {"animal", "pet"},
+		{"pets", "pet"}, {"dogs", "pet"}, {"cats", "pet"}, {"animals", "pet"},
 		{"motion", "motion"}, {"movement", "motion"},
-		{"linecross", "motion"}, {"line_cross", "motion"}, {"crossline", "motion"},
+		{"linecross", "motion"}, {"crossline", "motion"}, {"cross", "motion"},
 		{"linedetector", "motion"}, {"crossing", "motion"},
 		{"intrusion", "motion"}, {"regionenter", "motion"}, {"regionexit", "motion"},
 		{"regiondetector", "motion"}, {"fielddetector", "motion"}, {"objectsinside", "motion"},
@@ -688,7 +740,7 @@ func onvifTopicType(topic string) string {
 		{"sound", "other"}, {"audio", "other"}, {"smoke", "other"},
 	}
 	for _, k := range keys {
-		if strings.Contains(t, k.key) {
+		if words[k.key] {
 			return k.kind
 		}
 	}
@@ -708,6 +760,10 @@ func onvifEventActive(raw []byte) (string, bool) {
 	var topic string
 	var data []xmlSimpleItem
 	inTopic := false
+	// Only <tt:Data> items describe the event state. <tt:Source> carries
+	// tokens such as Rule or VideoSourceConfigurationToken (and a rule named
+	// "People…"), which must not participate in typing or state detection.
+	var dataDepth int
 	var topicSb strings.Builder
 	dec := xml.NewDecoder(bytes.NewReader(raw))
 	for {
@@ -721,7 +777,12 @@ func onvifEventActive(raw []byte) (string, bool) {
 			case "Topic":
 				inTopic = true
 				topicSb.Reset()
+			case "Data":
+				dataDepth++
 			case "SimpleItem":
+				if dataDepth == 0 {
+					continue
+				}
 				var it xmlSimpleItem
 				for _, a := range el.Attr {
 					switch a.Name.Local {
@@ -738,37 +799,59 @@ func onvifEventActive(raw []byte) (string, bool) {
 				topicSb.Write([]byte(el))
 			}
 		case xml.EndElement:
-			if inTopic && el.Name.Local == "Topic" {
-				inTopic = false
-				topic = strings.TrimSpace(topicSb.String())
+			switch el.Name.Local {
+			case "Topic":
+				if inTopic {
+					inTopic = false
+					topic = strings.TrimSpace(topicSb.String())
+				}
+			case "Data":
+				if dataDepth > 0 {
+					dataDepth--
+				}
 			}
 		}
 	}
 	var dtype = onvifTopicType(topic)
 	if dtype == "" {
-		// No recognized topic; fall back to inspecting State-bearing items.
+		// No recognized topic; infer the type from Data item names only
+		// ("IsPeople", "IsVehicle", ...). Values are booleans and never add
+		// a type. The active item wins: {IsPeople=false, IsVehicle=true}
+		// is a vehicle, not a person.
 		for _, it := range data {
-			if d := onvifTopicType(it.Name + " " + it.Value); d != "" {
-				dtype = d
+			if strings.EqualFold(it.Value, "true") {
+				if d := onvifTopicType(it.Name); d != "" {
+					dtype = d
+					break
+				}
+			}
+		}
+		for _, it := range data {
+			if dtype != "" {
 				break
+			}
+			if d := onvifTopicType(it.Name); d != "" {
+				dtype = d
 			}
 		}
 	}
 	// A detection requires a "true" state item.
 	for _, it := range data {
 		// ONVIF boolean state items are named variously: "State"/"Active"
-		// (generic), but the CellMotionDetector uses "IsMotion" and some
-		// firmwares use "Alarm". Without these, an IsMotion=false stop
-		// notification fell through to the "topic implies active" path below
-		// and started a spurious detection that never cleared.
-		if lname := strings.ToLower(it.Name); strings.Contains(lname, "state") || strings.Contains(lname, "active") || strings.Contains(lname, "motion") || strings.Contains(lname, "alarm") {
-			if strings.EqualFold(it.Value, "true") {
-				return dtype, true
-			}
-			// Explicit false ends the event: not a fresh detection.
-			if strings.EqualFold(it.Value, "false") {
-				return dtype, false
-			}
+		// (generic), "Alarm" and "Motion", while Tapo smart detections use
+		// "IsMotion"/"IsPeople"/"IsVehicle"/"IsPet"/... Without the Is*
+		// prefix an IsPeople=false stop notification fell through to the
+		// "topic implies active" path below and started a spurious detection
+		// that never cleared (and could re-arm Pushover on the way out).
+		// Any true state item wins over a false one in the same message.
+		if onvifStateItem(it.Name) && strings.EqualFold(it.Value, "true") {
+			return dtype, true
+		}
+	}
+	for _, it := range data {
+		// Explicit false ends the event: not a fresh detection.
+		if onvifStateItem(it.Name) && strings.EqualFold(it.Value, "false") {
+			return dtype, false
 		}
 	}
 	// Some Tapo firmwares only emit the true notification without a State item.
@@ -776,6 +859,12 @@ func onvifEventActive(raw []byte) (string, bool) {
 		return dtype, true
 	}
 	return dtype, false
+}
+
+// onvifStateItem reports whether a Data SimpleItem carries the event state.
+func onvifStateItem(name string) bool {
+	var lname = strings.ToLower(name)
+	return strings.HasPrefix(lname, "is") || strings.Contains(lname, "state") || strings.Contains(lname, "active") || strings.Contains(lname, "motion") || strings.Contains(lname, "alarm")
 }
 
 // xmlSimpleItem is a parsed <tt:SimpleItem Name=".." Value=".."/>.

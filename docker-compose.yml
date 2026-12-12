@@ -4,6 +4,9 @@ services:
     image: taponvr:latest
     container_name: taponvr
     restart: unless-stopped
+    # Graceful shutdown: finalize manual recordings + wait for clip assembly
+    # (the app targets well under this; Docker's default is only 10s).
+    stop_grace_period: 30s
     # Run as the invoking host user so bind-mounted ./data files are owned by
     # you, not by the image default UID 65532. Pass your IDs at startup:
     #   UID=$(id -u) GID=$(id -g) docker compose up -d --build

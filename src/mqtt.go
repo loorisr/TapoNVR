@@ -458,6 +458,7 @@ func mqttPublishHassDiscovery() {
 		prefix = "taponvr"
 	}
 	// Switch entities for detection/recording/s3/snapshots/pushover
+	var availTopic = mqttTopic(prefix, "status")
 	for _, ent := range []struct{ id, name string }{
 		{"detection", "Detection"},
 		{"recording", "Recording"},
@@ -477,6 +478,8 @@ func mqttPublishHassDiscovery() {
 			`,"unique_id":` + jsonString(uniqueID) +
 			`,"state_topic":` + jsonString(stateTopic) +
 			`,"command_topic":` + jsonString(cmdTopic) +
+			`,"availability_topic":` + jsonString(availTopic) +
+			`,"payload_available":"online","payload_not_available":"offline"` +
 			`,"payload_on":"ON","payload_off":"OFF"` +
 			`,"device":{"identifiers":[` + jsonString(prefix) + `],"name":"TapoNVR","manufacturer":"TapoNVR"}}`
 		mqttPublish(discoveryTopic, payload, true)
