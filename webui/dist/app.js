@@ -955,7 +955,13 @@ function refreshRecStatus(){
       var s = states[id] || {};
       _recActive[id]=!!s.recording;
       var btn = document.querySelector(camSel(id));
-      if(btn && !btn.disabled){ btn.textContent=_recActive[id]?"⏹ Stop":"🎬 Record"; btn.style.background=_recActive[id]?"#c0392b":""; btn.style.color=_recActive[id]?"#fff":""; }
+      if(btn && !btn.disabled){
+        var err = _recActive[id] ? (s.error || "") : "";
+        btn.textContent = _recActive[id] ? (err ? "⏹ Stop ⚠" : "⏹ Stop") : "🎬 Record";
+        btn.title = err;
+        btn.style.background=_recActive[id]?(err?"#b8860b":"#c0392b"):"";
+        btn.style.color=_recActive[id]?"#fff":"";
+      }
     });
   }).catch(function(){});
 }

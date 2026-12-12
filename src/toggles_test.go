@@ -640,7 +640,7 @@ func TestPushoverMissingTokensSkips(t *testing.T) {
 	withToggles(t, func() {
 		setPushoverEnabled(true)
 		pushRateMtx.Lock()
-		lastPushUnix = 0
+		pushLastByKey = map[string]int64{}
 		pushRateMtx.Unlock()
 		app := &App{cfg: &Config{}}
 		app.cfg.Alerts.Pushover.Enabled = true
@@ -651,8 +651,8 @@ func TestPushoverMissingTokensSkips(t *testing.T) {
 		pushNotify(app, "motion", "t", "m", "/nonexistent.jpg")
 		pushRateMtx.Lock()
 		defer pushRateMtx.Unlock()
-		if lastPushUnix != 0 {
-			t.Fatalf("missing tokens consumed throttle slot: lastPushUnix=%d", lastPushUnix)
+		if len(pushLastByKey) != 0 {
+			t.Fatalf("missing tokens consumed throttle slot: %v", pushLastByKey)
 		}
 	})
 }

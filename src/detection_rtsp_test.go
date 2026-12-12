@@ -263,9 +263,9 @@ func TestSEIDepacketizerSTAPB(t *testing.T) {
 
 func TestSEIDepacketizerMTAP16(t *testing.T) {
 	var nalu = buildSEINAL(5, markerPayload(markerUnit(6, 0.2, 0.2, 0.4, 0.4)))
-	var mtap = []byte{26, 0, byte(len(nalu))}
+	var mtap = []byte{26, 0x00, 0x01, 0, byte(len(nalu))} // header, DONB, size
+	mtap = append(mtap, 0x00, 0x00, 0x00)                 // DOND + 2-byte timestamp offset
 	mtap = append(mtap, nalu...)
-	mtap = append(mtap, 0x00, 0x00, 0x00) // DONB + 2-byte timestamp offset
 	var d seiRTPDepacketizer
 	var boxes []detBox
 	for _, n := range d.decode(mtap) {

@@ -145,11 +145,13 @@ See `config.example.yaml` for the full file. Key settings:
 | `server.port` | HTTP port for the API and web UI (default `8971`) |
 | `server.data_dir` | Storage root for detections and `db.sqlite` |
 | `server.retention_days` | Delete media and DB rows older than this (`0` = keep forever) |
+| `server.events_retention_days` | Prune raw ONVIF events independently (default `30`, `0` = keep forever) |
 | `server.log_level` | Server log verbosity: `debug`, `info`, `warn`, `error` |
 | `server.auth` | HTTP Basic credentials for the API and SPA |
 | `server.auth.disabled` | Explicitly allow an open UI (only behind a trusted proxy) |
 | `server.onvif_notify_url` | **Webhook URL** cameras POST motion events to; required for ONVIF detection, not for RTSP-only |
 | `stream.go2rtc_path` / `stream.port` | go2rtc binary path and API port |
+| `stream.webrtc_port` / `stream.webrtc_candidates` | WebRTC UDP port (default `8555`) and advertised host candidates (set `["192.168.1.10:8555"]` behind Docker bridge networking) |
 | `record.mode` | `event` (record around detections) or `buffer` (rolling window, frozen on detection) |
 | `record.pre_detection` / `record.post_detection` | Seconds recorded before and after a detection |
 | `record.enabled` | Master switch for clip recording (default `true`) |
@@ -157,7 +159,7 @@ See `config.example.yaml` for the full file. Key settings:
 | `record.snapshots.enabled` | Master switch for snapshots (default `true`) |
 | `record.snapshots.count` / `record.snapshots.interval_s` | Snapshots per detection and minimum delay between captures (`count: -1` = shoot while motion is active, capped at 60 shots / 180 s) |
 | `storage.enabled` / `storage.s3.*` | S3-compatible upload (MinIO, R2, …) |
-| `storage.max_size_gb` / `storage.max_disk_pct` / `storage.min_free_gb` | Disk guard (0 = off, checked at boot then every 10 min): when the recordings (clips + snapshots under `data_dir/detections`) exceed `max_size_gb`, or data_dir's filesystem breaches `max_disk_pct` / `min_free_gb`, the oldest unlocked detections are deleted (with their S3 copies) until back under. Locked recordings are never deleted but still count toward `max_size_gb` |
+| `storage.max_size_gb` / `storage.max_disk_pct` / `storage.min_free_gb` | Disk guard (0 = off, checked at boot then every 10 min): when the recordings (clips + snapshots under `data_dir/detections` and `data_dir/manual`) exceed `max_size_gb`, or data_dir's filesystem breaches `max_disk_pct` / `min_free_gb`, the oldest unlocked detections are deleted (with their S3 copies) until back under. Locked recordings are never deleted but still count toward `max_size_gb` |
 | `mqtt.*` | MQTT broker connection and event publishing (`rearm_s`, default 60, 0 = off: once a camera+type was published, its raw events and new detection groups stay silent until that camera has gone `rearm_s` seconds without an event of that type; a tag promotion to an armed type is still published) |
 | `vision.*` | Optional YOLO snapshot analysis via an external `POST /v1/detect` API (async, degraded-silent; `rearm_s`, default 60, 0 = off: new detection groups of an object staying in view are not re-analyzed until that camera has gone `rearm_s` seconds without an event of that type; manual re-analysis is not limited) |
 | `detection.source` | `onvif` (webhook, type only — default), `rtsp` (camera AI boxes + type from H.264 SEI), or `both` |
@@ -350,7 +352,7 @@ cameras:
 
 In `record.mode: buffer` (default), each camera keeps a continuous **rolling
 ring buffer** of the last `record.pre_detection` seconds of video. It lives in a
-**RAM-backed tmpfs** (`/dev/shm/taponvr/buffer/<cam>/` on Linux) by default, so
+**RAM-backed tmpfs** (`/dev/shm/taponvr/<port>-<data_dir hash>/buffer/<cam>/` on Linux) by default, so
 the continuously-recycled segments are never written to durable flash and cause
 no disk wear; only the finished clips and snapshots are saved to `data_dir`.
 Override the location with `record.buffer_dir`.
@@ -452,7 +454,7 @@ from the event time).
 | `GET/POST /api/snapshots/state?enabled=` | Snapshot switch |
 | `GET/POST /api/s3/state?enabled=` | S3 upload switch (uploads only; deletes always run) |
 | `POST /api/s3/retry` | Re-upload recordings pending S3 (`s3_expected=1 AND uploaded=0`) in background (also runs automatically every hour) |
-| `GET/POST /api/pushover/state?enabled=` | Push notification switch (throttled by `alerts.pushover.min_interval_s`; repeats for an object staying in view are suppressed until `alerts.pushover.rearm_s` seconds without an event) |
+| `GET/POST /api/pushover/state?enabled=` | Push notification switch (throttled per camera+type by `alerts.pushover.min_interval_s`; repeats for an object staying in view are suppressed until `alerts.pushover.rearm_s` seconds without an event) |
 | `GET /api/mqtt/status` | MQTT connection + feature states |
 | `GET /api/system/backup` | Backup descriptor JSON (config snapshot + DB/media inventory; see [Backup and restore](#backup-and-restore)) |
 
@@ -464,9 +466,9 @@ Basic Auth is required on all API and web routes, unless
 
 No TLS in the app by design — terminate TLS at the proxy and forward plain HTTP
 to `127.0.0.1:8971`. Preserve client info and pass Basic auth through untouched.
-The app relies on the browser's native Basic dialog; the session cookie is
-`SameSite=Lax`, so keep the proxy on the same site or expect a re-login per
-top-level navigation.
+The app relies on the browser's native Basic dialog (there is no session
+cookie), so the browser re-authenticates per realm/site after a restart of the
+browser session.
 
 **Caddy**
 

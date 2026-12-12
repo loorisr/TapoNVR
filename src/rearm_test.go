@@ -106,9 +106,13 @@ func TestPushRearmNotConsumedByThrottle(t *testing.T) {
 		app.cfg.Alerts.Pushover.MinIntervalS = 3600
 		app.cfg.Alerts.Pushover.RearmS = 60
 		pushRateMtx.Lock()
-		lastPushUnix = 1 << 40 // far future: always throttled
+		pushLastByKey[pushRateKey("cam1", "person")] = 1 << 40 // far future: always throttled
 		pushRateMtx.Unlock()
-		defer func() { pushRateMtx.Lock(); lastPushUnix = 0; pushRateMtx.Unlock() }()
+		defer func() {
+			pushRateMtx.Lock()
+			delete(pushLastByKey, pushRateKey("cam1", "person"))
+			pushRateMtx.Unlock()
+		}()
 		if tk := pushPrepare(app, "cam1", "person", "t"); tk.ok {
 			t.Fatal("expected throttled")
 		}

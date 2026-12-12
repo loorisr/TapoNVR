@@ -11,10 +11,10 @@ import (
 	"github.com/bluenviron/gortsplib/v5/pkg/base"
 	"github.com/bluenviron/gortsplib/v5/pkg/description"
 	"github.com/bluenviron/gortsplib/v5/pkg/format"
-	"github.com/bluenviron/gortsplib/v5/pkg/format/rtph264"
 	"github.com/pion/rtp"
 	"io"
 	"io/fs"
+	"mime"
 	"net"
 	"net/http"
 	"net/url"
@@ -282,10 +282,9 @@ func authClientIP(r *http.Request) string {
 
 // authOK checks HTTP Basic credentials against config (constant-time
 // comparison so usernames/passwords aren't enumerable via timing).
-// NOTE: an empty server.auth.password leaves the API open (backward compat
-// for existing deployments, ideally behind a reverse proxy). Set
-// server.auth.disabled=true to acknowledge it explicitly and silence the
-// once-per-process WARN below.
+// An empty server.auth.password is only reachable with server.auth.disabled=true
+// (loadConfig refuses to start otherwise): the explicit flag acknowledges an
+// open UI behind a trusted reverse proxy.
 func authOK(app *App, w http.ResponseWriter, r *http.Request) bool {
 	if app.cfg.Server.Auth.Password == "" {
 		if !app.cfg.Server.Auth.Disabled {
@@ -347,8 +346,9 @@ func probeHost(h string) string {
 	return host
 }
 
-// serve starts the HTTP server and blocks.
-func serve(app *App) error {
+// serve starts the HTTP server and blocks until ctx is canceled (graceful
+// shutdown) or ListenAndServe fails.
+func serve(app *App, ctx context.Context) error {
 	initStreamProxy(app)
 	var mux = http.NewServeMux()
 	mux.HandleFunc("/stream/", func(w http.ResponseWriter, r *http.Request) {
@@ -394,7 +394,28 @@ func serve(app *App) error {
 		ReadTimeout:       60 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
-	return srv.ListenAndServe()
+	var errCh = make(chan error, 1)
+	go func() { errCh <- srv.ListenAndServe() }()
+	select {
+	case err := <-errCh:
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		return err
+	case <-ctx.Done():
+		// Bound shutdown below Docker's stop_grace_period: SSE clients and
+		// long media downloads get 8s, then main finalizes recordings.
+		var shutdownCtx, cancel = context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			logIt(LWARN, "http shutdown incomplete", map[string]string{"error": err.Error()})
+		}
+		var err = <-errCh
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		return err
+	}
 }
 
 // handle dispatches API and static requests.
@@ -422,13 +443,8 @@ func csrfOK(r *http.Request) bool {
 		return false
 	}
 	// Neither Sec-Fetch-Site nor Origin: could be curl/automation or an old
-	// browser. X-Requested-With marks AJAX; JSON bodies mark automation.
-	if r.Header.Get("X-Requested-With") != "" {
-		return true
-	}
-	if ct := r.Header.Get("Content-Type"); strings.Contains(strings.ToLower(ct), "json") {
-		return true
-	}
+	// browser. Requests without browser headers cannot be cross-site forged,
+	// so they are allowed (X-Requested-With/JSON are not required).
 	return true
 }
 
@@ -614,19 +630,11 @@ func handlePTZ(app *App, w http.ResponseWriter, r *http.Request, path string) {
 		return
 	}
 	var id = seg[3]
-	var idx int
-	var found = false
-	for i := range app.cfg.Cameras {
-		if fmt.Sprintf("cam%d", i) == id {
-			idx, found = i, true
-			break
-		}
-	}
-	if !found {
+	cam, idx := cameraByID(app, id)
+	if idx < 0 || cam == nil {
 		writeJSON(w, 404, "{\"error\":\"no such camera\"}")
 		return
 	}
-	var cam = &app.cfg.Cameras[idx]
 	var q = r.URL.Query()
 	var action = q.Get("action")
 	if action == "" {
@@ -685,19 +693,11 @@ func handleCameraSnapshot(app *App, w http.ResponseWriter, r *http.Request, path
 		return
 	}
 	var id = seg[3]
-	var idx int
-	var found = false
-	for i := range app.cfg.Cameras {
-		if fmt.Sprintf("cam%d", i) == id {
-			idx, found = i, true
-			break
-		}
-	}
-	if !found {
+	cam, idx := cameraByID(app, id)
+	if idx < 0 || cam == nil {
 		writeJSON(w, 404, "{\"error\":\"no such camera\"}")
 		return
 	}
-	var cam = &app.cfg.Cameras[idx]
 	var camID = id
 	var dir = app.cfg.Server.DataDir + "/manual/" + camID
 	_ = ensureDir(dir)
@@ -786,9 +786,9 @@ func handleCamerasRecordStatus(app *App, w http.ResponseWriter, r *http.Request)
 		var camID = fmt.Sprintf("cam%d", i)
 		var inner string
 		if st := manualRecMap[camID]; st != nil {
-			inner = `"recording":true,"started_at":` + strconv.FormatInt(st.start, 10)
+			inner = `"recording":true,"started_at":` + strconv.FormatInt(st.start, 10) + `,"error":` + jsonString(st.errMsg)
 		} else {
-			inner = `"recording":false,"started_at":0`
+			inner = `"recording":false,"started_at":0,"error":""`
 		}
 		pairs = append(pairs, jsonString(camID)+`:{`+inner+`}`)
 	}
@@ -807,29 +807,27 @@ func handleCameraRecord(app *App, w http.ResponseWriter, r *http.Request, path s
 		return
 	}
 	var id = seg[3]
-	var idx int
-	var found = false
-	for i := range app.cfg.Cameras {
-		if fmt.Sprintf("cam%d", i) == id {
-			idx, found = i, true
-			break
-		}
-	}
-	if !found {
+	cam, idx := cameraByID(app, id)
+	if idx < 0 || cam == nil {
 		writeJSON(w, 404, "{\"error\":\"no such camera\"}")
 		return
 	}
-	var cam = &app.cfg.Cameras[idx]
 	var camID = id
 
 	if r.Method == "GET" {
 		manualRecMtx.Lock()
 		st, ok := manualRecMap[camID]
+		var stErr string
+		var started int64
+		if ok && st != nil {
+			stErr = st.errMsg
+			started = st.start
+		}
 		manualRecMtx.Unlock()
 		if ok && st != nil {
-			writeJSON(w, 200, "{\"recording\":true,\"started_at\":"+strconv.FormatInt(st.start, 10)+"}")
+			writeJSON(w, 200, `{"recording":true,"started_at":`+strconv.FormatInt(started, 10)+`,"error":`+jsonString(stErr)+`}`)
 		} else {
-			writeJSON(w, 200, "{\"recording\":false}")
+			writeJSON(w, 200, `{"recording":false,"error":""}`)
 		}
 		return
 	}
@@ -1002,17 +1000,10 @@ func runLegacyManualRecord(app *App, job *manualJob, cam *CameraCfg, camID strin
 
 // startManualRecord starts a toggle-mode manual recording, returns tmp clip path.
 func startManualRecord(app *App, camID, camName string) (string, error) {
-	idx := -1
-	for i := range app.cfg.Cameras {
-		if fmt.Sprintf("cam%d", i) == camID {
-			idx = i
-			break
-		}
-	}
-	if idx < 0 {
+	cam, idx := cameraByID(app, camID)
+	if idx < 0 || cam == nil {
 		return "", fmt.Errorf("no such camera")
 	}
-	cam := &app.cfg.Cameras[idx]
 	src := recordingsSource(app, cam, camID)
 	if src == "" {
 		return "", fmt.Errorf("no rtsp url")
@@ -1037,7 +1028,7 @@ func startManualRecord(app *App, camID, camName string) (string, error) {
 	manualRecMap[camID] = st
 	manualRecMtx.Unlock()
 	// start background loop
-	go manualRecordLoop(ctx, src, tmp, done)
+	go manualRecordLoop(ctx, src, tmp, done, st)
 	// Safety cap: a forgotten toggle recording stops itself after 30 min so
 	// it cannot fill data_dir unboundedly.
 	go func(id string) {
@@ -1061,6 +1052,62 @@ func startManualRecord(app *App, camID, camName string) (string, error) {
 // errNotRecording is returned by stopManualRecord when the camera has no
 // ongoing toggle recording (as opposed to a real stop/transmux failure).
 var errNotRecording = errors.New("not recording")
+
+// cleanupManualTemps removes unfinished ".mp4.ts" files left in data/manual by
+// a crash or SIGKILL. They have no detection row and would otherwise never be
+// listed, pruned or counted. Called at startup before any recording begins.
+func cleanupManualTemps(app *App) {
+	var root = app.cfg.Server.DataDir + "/manual"
+	var removed int
+	_ = filepath.WalkDir(root, func(p string, de fs.DirEntry, err error) error {
+		if err != nil || de.IsDir() {
+			return nil
+		}
+		if strings.HasSuffix(strings.ToLower(de.Name()), ".mp4.ts") {
+			if os.Remove(p) == nil {
+				removed++
+				logIt(LWARN, "removed unfinished manual recording", map[string]string{"path": p})
+			}
+		}
+		return nil
+	})
+	if removed > 0 {
+		pruneEmptyDirs(root)
+	}
+}
+
+// stopAllManualRecords finalizes every toggle recording in parallel (bounded
+// wait) so SIGTERM does not leave an unindexed .mp4.ts behind.
+func stopAllManualRecords(app *App, timeout time.Duration) {
+	manualRecMtx.Lock()
+	var ids []string
+	for id := range manualRecMap {
+		ids = append(ids, id)
+	}
+	manualRecMtx.Unlock()
+	if len(ids) == 0 {
+		return
+	}
+	var wg sync.WaitGroup
+	for _, id := range ids {
+		wg.Add(1)
+		go func(camID string) {
+			defer wg.Done()
+			if clip, err := stopManualRecord(app, camID); err == nil {
+				logIt(LINFO, "manual record finalized on shutdown", map[string]string{"camera": camID, "clip": clip})
+			} else if !errors.Is(err, errNotRecording) {
+				logIt(LWARN, "manual record finalize failed on shutdown", map[string]string{"camera": camID, "error": err.Error()})
+			}
+		}(id)
+	}
+	var done = make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(timeout):
+		logIt(LWARN, "shutdown: manual recordings still finalizing", map[string]string{"timeout_s": strconv.Itoa(int(timeout.Seconds()))})
+	}
+}
 
 func stopManualRecord(app *App, camID string) (string, error) {
 	manualRecMtx.Lock()
@@ -1100,15 +1147,16 @@ func stopManualRecord(app *App, camID string) (string, error) {
 		_ = os.Remove(st.tmp)
 	}
 	if s, e := os.Stat(finalDest); e != nil || s.Size() == 0 {
+		// Don't leave an empty .ts/.mp4 orphan behind when nothing was
+		// captured (camera unreachable during the whole recording).
+		_ = os.Remove(finalDest)
+		_ = os.Remove(st.tmp)
 		return "", fmt.Errorf("empty clip")
 	}
 	// create detection entry so it appears in Recordings
 	var camName = ""
-	for i := range app.cfg.Cameras {
-		if fmt.Sprintf("cam%d", i) == camID {
-			camName = app.cfg.Cameras[i].Name
-			break
-		}
+	if cam, _ := cameraByID(app, camID); cam != nil {
+		camName = cam.Name
 	}
 	nowMs := time.Now().Unix()
 	d := Detection{id: st.id, cameraID: camID, camName: camName, detType: "manual-video", confidence: 1.0, startedAt: st.start, endedAt: nowMs, snapshotPath: "", clipPath: finalDest, detSource: "manual"}
@@ -1144,25 +1192,54 @@ func stopManualRecord(app *App, camID string) (string, error) {
 	return clipURL, nil
 }
 
-// manualRecordLoop captures one manual recording into a single MPEG-TS file.
+// manualRecordLoop captures a manual recording into a single MPEG-TS file.
 // `done` is closed last (after the writer is flushed/closed) so the caller can
 // wait for a deterministic teardown instead of sleeping.
-// RTSP Start/Describe run under rtspOpTimeout (10s, see records.go) and honor
-// ctx cancel so a dead camera cannot pin the recorder goroutine.
-func manualRecordLoop(ctx context.Context, src, outTs string, done chan struct{}) {
+// A lost RTSP connection no longer ends the recording silently: the loop
+// reconnects (like bufferRecorder) and appends the new stream to the same TS
+// file, while the latest error is exposed through the record status API.
+// RTSP Start/Describe/Setup/Play run under rtspOpTimeout (10s, see records.go)
+// and honor ctx cancel so a dead camera cannot pin the recorder goroutine.
+func manualRecordLoop(ctx context.Context, src, outTs string, done chan struct{}, st *manualRecState) {
 	defer close(done)
-	select {
-	case <-ctx.Done():
-		return
-	default:
+	var w *tsSegmentWriter
+	defer func() {
+		if w != nil {
+			w.close()
+		}
+	}()
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		var err = manualRecordOnce(ctx, src, outTs, &w, st)
+		if ctx.Err() != nil {
+			return
+		}
+		if err != nil {
+			st.setManualRecError(err.Error())
+			logIt(LWARN, "manual record interrupted, reconnecting", map[string]string{"error": err.Error()})
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(2 * time.Second):
+		}
 	}
+}
+
+// manualRecordOnce establishes one RTSP session and records until it fails or
+// ctx is canceled. The writer (if any) is flushed on every exit path so an
+// interrupted stream leaves a decodable-file prefix and the next attempt can
+// append to it.
+func manualRecordOnce(ctx context.Context, src, outTs string, wp **tsSegmentWriter, st *manualRecState) error {
 	u, err := base.ParseURL(src)
 	if err != nil {
-		return
+		return err
 	}
-	c := gortsplib.Client{Scheme: u.Scheme, Host: u.Host}
+	c := newRTSPClient(u, "")
 	if err := rtspOpTimeout(10*time.Second, c.Start); err != nil {
-		return
+		return fmt.Errorf("start: %w", err)
 	}
 	defer c.Close()
 	var desc *description.Session
@@ -1173,31 +1250,46 @@ func manualRecordLoop(ctx context.Context, src, outTs string, done chan struct{}
 		}
 		return e
 	}); derr != nil || desc == nil {
-		return
+		return fmt.Errorf("describe: %v", derr)
 	}
-	select {
-	case <-ctx.Done():
-		return
-	default:
+	if ctx.Err() != nil {
+		return nil
 	}
 	var forma *format.H264
 	medi := desc.FindFormat(&forma)
 	if medi == nil {
-		return
+		return fmt.Errorf("no H264")
 	}
 	rtpDec, err := forma.CreateDecoder()
 	if err != nil {
-		return
+		return err
 	}
-	// single TS file for whole manual recording
-	w, err := newTsSegmentWriter(outTs, forma.SPS, forma.PPS)
-	if err != nil {
-		return
+	if err := rtspOpTimeout(10*time.Second, func() error {
+		_, e := c.Setup(desc.BaseURL, medi, 0, 0)
+		return e
+	}); err != nil {
+		return fmt.Errorf("setup: %w", err)
 	}
-	defer w.close()
-	if _, err := c.Setup(desc.BaseURL, medi, 0, 0); err != nil {
-		return
+	if *wp == nil {
+		var appendMode bool
+		if s, e := os.Stat(outTs); e == nil && s.Size() > 0 {
+			appendMode = true
+		}
+		nw, werr := newTsSegmentWriterOpt(outTs, forma.SPS, forma.PPS, appendMode)
+		if werr != nil {
+			return fmt.Errorf("writer: %w", werr)
+		}
+		*wp = nw
 	}
+	var w = *wp
+	// Flush and detach this writer when the session ends: the next attempt
+	// reopens in append mode, so a reconnect never truncates earlier footage.
+	defer func() {
+		w.close()
+		if *wp == w {
+			*wp = nil
+		}
+	}()
 	c.OnPacketRTP(medi, forma, func(pkt *rtp.Packet) {
 		select {
 		case <-ctx.Done():
@@ -1208,20 +1300,31 @@ func manualRecordLoop(ctx context.Context, src, outTs string, done chan struct{}
 		if !ok {
 			return
 		}
-		au, err := rtpDec.Decode(pkt)
-		if err != nil {
-			if !errors.Is(err, rtph264.ErrNonStartingPacketAndNoPrevious) && !errors.Is(err, rtph264.ErrMorePacketsNeeded) {
-			}
+		au, derr := rtpDec.Decode(pkt)
+		if derr != nil {
 			return
 		}
 		_ = w.writeH264(au, pts)
 	})
-	if _, err := c.Play(nil); err != nil {
-		return
+	if err := rtspOpTimeout(10*time.Second, func() error {
+		_, e := c.Play(nil)
+		return e
+	}); err != nil {
+		return fmt.Errorf("play: %w", err)
 	}
-	// wait until canceled
-	<-ctx.Done()
-	// deferred w.close() flushes; done is closed after it returns
+	st.setManualRecError("")
+	var errCh = make(chan error, 1)
+	go func() { errCh <- c.Wait() }()
+	select {
+	case <-ctx.Done():
+		c.Close()
+		return nil
+	case werr := <-errCh:
+		if werr == nil {
+			return fmt.Errorf("stream ended")
+		}
+		return werr
+	}
 }
 
 // handleManualSnapshot serves a previously captured manual media (snapshot or clip).
@@ -1246,14 +1349,7 @@ func handleManualSnapshot(app *App, w http.ResponseWriter, r *http.Request, path
 	var fname = parts[1]
 	// camID must be a configured camera; filename is a flat basename with a
 	// safe media extension (no subdirs, no hidden files).
-	var camOK = false
-	for i := range app.cfg.Cameras {
-		if fmt.Sprintf("cam%d", i) == camID {
-			camOK = true
-			break
-		}
-	}
-	if !camOK {
+	if cam, _ := cameraByID(app, camID); cam == nil {
 		writeJSON(w, 404, "{\"error\":\"no such camera\"}")
 		return
 	}
@@ -1450,11 +1546,7 @@ func handleDetections(app *App, w http.ResponseWriter, r *http.Request) {
 	}
 	var dlist []Detection
 	var err error
-	if label != "" || hasVision {
-		dlist, err = listDetectionsFiltered(app.db, from, to, cam, ty, label, hasVision, limit, offset)
-	} else {
-		dlist, err = listDetectionsFiltered(app.db, from, to, cam, ty, "", false, limit, offset)
-	}
+	dlist, err = listDetectionsFiltered(app.db, from, to, cam, ty, label, hasVision, limit, offset)
 	if err != nil {
 		writeJSON(w, 500, "{\"error\":"+jsonString(err.Error())+"}")
 		return
@@ -1500,7 +1592,15 @@ func handleOnvifEvents(app *App, w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var cam, ty, from, to = parseListFilter(r)
-	var elist, err = listOnvifEvents(app.db, from, to, cam, ty)
+	var limit = 1000
+	if v, err := strconv.Atoi(strings.TrimSpace(r.URL.Query().Get("limit"))); err == nil && v > 0 {
+		limit = v
+	}
+	var offset int
+	if v, err := strconv.Atoi(strings.TrimSpace(r.URL.Query().Get("offset"))); err == nil && v > 0 {
+		offset = v
+	}
+	var elist, err = listOnvifEventsPage(app.db, from, to, cam, ty, limit, offset)
 	if err != nil {
 		writeJSON(w, 500, "{\"error\":"+jsonString(err.Error())+"}")
 		return
@@ -2095,6 +2195,12 @@ func s3RetryLoop(app *App) {
 // Small files (snapshots) upload concurrently via s3PutFiles; the clip streams
 // separately since it can be hundreds of MB.
 func s3RetryOne(app *App, d *Detection) bool {
+	var fail = func() bool {
+		if err := dbResetUploaded(app.db, d.id); err != nil {
+			logIt(LWARN, "s3 reset-uploaded failed", map[string]string{"id": d.id, "error": err.Error()})
+		}
+		return false
+	}
 	var small []s3PutJob
 	if d.snapshotPath != "" {
 		// Deleted primary: not fatal, or the row would stay pending forever and
@@ -2116,12 +2222,12 @@ func s3RetryOne(app *App, d *Detection) bool {
 		}
 	}
 	if len(small) > 0 && !s3PutFiles(app, small) {
-		return false
+		return fail()
 	}
 	if d.clipPath != "" {
 		if _, serr := os.Stat(d.clipPath); serr == nil {
 			if err := s3PutFile(app, s3KeyForPath(d.clipPath), d.clipPath, clipContentType(d.clipPath)); err != nil {
-				return false
+				return fail()
 			}
 		}
 		// clip path recorded but file gone (pruned): treat remaining files as complete
@@ -2913,27 +3019,13 @@ func serveStatic(app *App, w http.ResponseWriter, r *http.Request, path string) 
 		_, _ = w.Write([]byte("not found"))
 		return
 	}
-	var ctype = "text/html"
-	if strings.HasSuffix(path, ".js") {
-		ctype = "application/javascript"
-	}
-	if strings.HasSuffix(path, ".css") {
-		ctype = "text/css"
-	}
-	if strings.HasSuffix(path, ".svg") {
-		ctype = "image/svg+xml"
-	}
-	if strings.HasSuffix(path, ".json") {
-		ctype = "application/json"
-	}
-	if strings.HasSuffix(path, ".png") {
-		ctype = "image/png"
-	}
-	if strings.HasSuffix(path, ".jpg") || strings.HasSuffix(path, ".jpeg") {
-		ctype = "image/jpeg"
-	}
-	if strings.HasSuffix(path, ".mp4") {
-		ctype = "video/mp4"
+	var ctype = mime.TypeByExtension(strings.ToLower(filepath.Ext(st.Name())))
+	if ctype == "" {
+		if filepath.Ext(st.Name()) == "" {
+			ctype = "text/html" // SPA index fallback
+		} else {
+			ctype = "application/octet-stream"
+		}
 	}
 	w.Header().Set("Content-Type", ctype)
 	setStaticSecurityHeaders(w)
