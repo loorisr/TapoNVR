@@ -33,7 +33,7 @@ FROM --platform=$BUILDPLATFORM alpine:3.25 AS go2rtc-fetch
 # non-reproducible and skips verification unless GO2RTC_SHA256 is set.
 # NOTE: every go2rtc release before v1.9 was deleted upstream, so its download
 # URLs now 404 — the pin must stay on an existing release tag.
-ARG GO2RTC_VERSION=v1.10.0
+ARG GO2RTC_VERSION=v1.11.0
 # Per-architecture integrity pins for GO2RTC_VERSION. A single GO2RTC_SHA256
 # cannot work multi-arch: each CPU downloads a different artifact. Pass
 # GO2RTC_SHA256 to override the default pin when bumping GO2RTC_VERSION
@@ -53,10 +53,10 @@ ARG TARGETVARIANT
 RUN apk add --no-cache curl file \
     && arch="${TARGETARCH}${TARGETVARIANT}" \
     && case "$arch" in \
-         amd64) art=go2rtc_linux_amd64; expect=4446615151954aa0dd107f69f93cbc643058d891c685c02ac93c385c67c5b922 ;; \
-         arm64) art=go2rtc_linux_arm64; expect=60cf1bd3fa7fe6fbcbcba94fc61fc628a7576b14e4b485609b68160c86900b58 ;; \
-         armv7) art=go2rtc_linux_arm;   expect=6f30661c9f310cf84265a534dbd945394f4a70f82aba098a09850f4fa215bc91 ;; \
-         armv6) art=go2rtc_linux_armv6; expect=2602c5e27bb81a9302d66ec3c8ff3f699e00a0dd106502f84404689c1c17b5fa ;; \
+         amd64) art=go2rtc_linux_amd64; expect=1929e3f41bbb9dae76e0180a25271f019c66e291aef316e225fd044fbb51686c ;; \
+         arm64) art=go2rtc_linux_arm64; expect=876cb62cd9140e8bb21db02b4539d44aed5b565bc24996cb94f8b9e87ea035f0 ;; \
+         armv7) art=go2rtc_linux_arm;   expect=f201654cb8ef20fbad5b7ab9b2c92255e985a91d1b9fc43ce49cd00cbfc180cc ;; \
+         armv6) art=go2rtc_linux_armv6; expect=e13bdc5f477b3c11f1d3168094ce6a6005f17438934e8d74dbf3c90d4eebdb9f ;; \
          *) echo "unsupported architecture: $arch" >&2; exit 1 ;; \
        esac \
     && [ -z "$GO2RTC_SHA256" ] || expect="$GO2RTC_SHA256" \

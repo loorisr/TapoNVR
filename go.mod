@@ -4,8 +4,8 @@ go 1.27.5
 
 require (
 	github.com/Eyevinn/hi264 v0.12.3
-	github.com/bluenviron/gortsplib/v5 v5.7.1
-	github.com/bluenviron/mediacommon/v2 v2.10.1
+	github.com/bluenviron/gortsplib/v5 v5.8.0
+	github.com/bluenviron/mediacommon/v2 v2.11.0
 	github.com/eclipse/paho.mqtt.golang v1.5.2
 	github.com/minio/minio-go/v7 v7.4.1
 	github.com/pion/rtp v1.10.6
