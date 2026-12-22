@@ -8,10 +8,10 @@ github.com/asticode/go-astikit v0.59.0 h1:tjbwDym+MTSxqkAhJoHRZmHMXK6Jv4vGx+97Fp
 github.com/asticode/go-astikit v0.59.0/go.mod h1:fV43j20UZYfXzP9oBn33udkvCvDvCDhzjVqoLFuuYZE=
 github.com/asticode/go-astits v1.17.0 h1:KrDxalNhZ/GJkbgVweD5xxCA9XoaW7tHuFiJB/sAZxs=
 github.com/asticode/go-astits v1.17.0/go.mod h1:psImoC1BhcAWIsyM/RnbO1OgUW+XSf8fZpFvF5McDyo=
-github.com/bluenviron/gortsplib/v5 v5.7.1 h1:uwKnvhi8tyhfFppobsQxrhvc6OULPuQIsiz/XGF8j4A=
-github.com/bluenviron/gortsplib/v5 v5.7.1/go.mod h1:0fXBgt3YKAJRrXAuo9o/g0/Z52UVywu9iG+DG2DkIfg=
-github.com/bluenviron/mediacommon/v2 v2.10.1 h1:slbSeg3NIU1cwNyKzGH1VISgxOOdUgjxcRoZJo9UIP0=
-github.com/bluenviron/mediacommon/v2 v2.10.1/go.mod h1:0fLCC4wHBUnC+Oz5EM+6edO97WAGNM18VAdpu34oltY=
+github.com/bluenviron/gortsplib/v5 v5.8.0 h1:4r6jgbu6x74Pc34Oi9jS04KOs/Y4YP3ZslEQ8z3JsFE=
+github.com/bluenviron/gortsplib/v5 v5.8.0/go.mod h1:l40skt2nD0XTB7TxjRLdzpdFTlAVRuCbHHqB2UJ8iLU=
+github.com/bluenviron/mediacommon/v2 v2.11.0 h1:X9FFKUFgKyTBAk2/huFdpbtia4x292PtKUAhMhQ9yaQ=
+github.com/bluenviron/mediacommon/v2 v2.11.0/go.mod h1:W46cTcy4yAY5bZi27FntcoOEiTSxAiKF9TZIfQOMCcw=
 github.com/cespare/xxhash/v2 v2.3.0 h1:UL815xU9SqsFlibzuggzjXhog7bL6oX9BbNZnL2UFvs=
 github.com/cespare/xxhash/v2 v2.3.0/go.mod h1:VGX0DQ3Q6kWi7AoAeZDth3/j3BFtOZR5XLFGgcrjCOs=
 github.com/creack/pty v1.1.7/go.mod h1:lj5s0c3V2DBrqTV7llrYr5NG6My20zk30Fl46Y7DoTY=
