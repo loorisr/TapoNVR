@@ -106,6 +106,70 @@ type RecordCfg struct {
 	// view is then only logged as raw events. A different type (a person next
 	// to the parked car) is recorded. 0 = record every group (default).
 	RearmS int `yaml:"rearm_s"`
+	// Compression re-encodes older clips in the background (see compress.go).
+	Compression CompressionCfg `yaml:"compression"`
+}
+
+// CompressionCfg tunes the background re-encoding of recorded clips.
+type CompressionCfg struct {
+	Enabled bool `yaml:"enabled"`
+	// AfterHours keeps the original this long before compressing it
+	// (0 = as soon as the clip is ready).
+	AfterHours int `yaml:"after_hours"`
+	// MaxHeight reduces taller clips to this height (0 = keep the size).
+	MaxHeight int `yaml:"max_height"`
+	// CRF is the x264 quality: higher is smaller and less detailed.
+	CRF int `yaml:"crf"`
+	// Preset is the x264 speed preset (ultrafast ... slow).
+	Preset string `yaml:"preset"`
+	// Threads bounds the CPU cores used.
+	Threads int `yaml:"threads"`
+	// VaapiDevice is the GPU render node used when it exists; the CPU is the
+	// fallback ("" = CPU only).
+	VaapiDevice string `yaml:"vaapi_device"`
+	// EncoderPath is an ffmpeg binary with libx264 (and h264_vaapi).
+	EncoderPath string `yaml:"encoder_path"`
+}
+
+// defaultEncoderPath is where the Docker image installs its encoder.
+const defaultEncoderPath = "/usr/lib/taponvr/ffmpeg"
+
+var compressionKnownKeys = map[string]bool{
+	"enabled": true, "after_hours": true, "max_height": true, "crf": true,
+	"preset": true, "threads": true, "vaapi_device": true, "encoder_path": true,
+}
+
+// compressionPresets lists the accepted x264 presets, fastest first.
+var compressionPresets = []string{"ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow"}
+
+// clampCompressionConfig brings record.compression back to usable values.
+func clampCompressionConfig(c *CompressionCfg) {
+	for _, r := range []struct {
+		name          string
+		v             *int
+		min, max, def int
+		zeroOK        bool
+	}{
+		{"after_hours", &c.AfterHours, 1, 8760, 24, true},
+		{"max_height", &c.MaxHeight, 240, 4320, 1080, true},
+		{"crf", &c.CRF, 18, 40, 32, false},
+		{"threads", &c.Threads, 1, 16, 2, false},
+	} {
+		if (*r.v == 0 && r.zeroOK) || (*r.v >= r.min && *r.v <= r.max) {
+			continue
+		}
+		configWarn(fmt.Sprintf("config clamped: record.compression.%s not in %d..%d, using %d", r.name, r.min, r.max, r.def), map[string]string{"value": strconv.Itoa(*r.v)})
+		*r.v = r.def
+	}
+	c.Preset = strings.ToLower(strings.TrimSpace(c.Preset))
+	if !slices.Contains(compressionPresets, c.Preset) {
+		configWarn("config clamped: record.compression.preset must be one of "+strings.Join(compressionPresets, "|")+", using veryfast", map[string]string{"value": c.Preset})
+		c.Preset = "veryfast"
+	}
+	c.VaapiDevice = strings.TrimSpace(c.VaapiDevice)
+	if c.EncoderPath = strings.TrimSpace(c.EncoderPath); c.EncoderPath == "" {
+		c.EncoderPath = defaultEncoderPath
+	}
 }
 
 // recordKnownKeys lists every YAML key accepted under `record:`, and
@@ -118,7 +182,7 @@ var recordKnownKeys = map[string]bool{
 	"pre_detection_seconds": true, "post_detection_seconds": true,
 	"buffer_seconds": true, "clip_seconds": true,
 	"buffer_dir": true, "snapshots": true, "retention_by_type": true,
-	"rearm_s": true,
+	"rearm_s": true, "compression": true,
 }
 var snapshotKnownKeys = map[string]bool{
 	"enabled": true, "count": true, "interval_s": true,
@@ -182,19 +246,26 @@ func (r *RecordCfg) UnmarshalYAML(node *yaml.Node) error {
 	if aux.RearmS != nil {
 		r.RearmS = *aux.RearmS
 	}
-	// Decode the snapshots sub-node INTO the existing value: a wholesale copy of
-	// a freshly-decoded struct would reset the count/interval_s defaults to 0
-	// whenever the block sets only some of the keys. The sub-node is located
-	// explicitly so its own keys can be validated as well.
+	// Decode the snapshots and compression sub-nodes INTO the existing value: a
+	// wholesale copy of a freshly-decoded struct would reset the defaults to 0
+	// whenever the block sets only some of the keys. The sub-nodes are located
+	// explicitly so their own keys can be validated as well.
 	for i := 0; i+1 < len(node.Content); i += 2 {
-		if node.Content[i].Value != "snapshots" {
+		var sub = node.Content[i+1]
+		var known map[string]bool
+		var into any
+		switch node.Content[i].Value {
+		case "snapshots":
+			known, into = snapshotKnownKeys, &r.Snapshots
+		case "compression":
+			known, into = compressionKnownKeys, &r.Compression
+		default:
 			continue
 		}
-		var sub = node.Content[i+1]
-		if err := rejectUnknownKeys(sub, snapshotKnownKeys, "record.snapshots"); err != nil {
+		if err := rejectUnknownKeys(sub, known, "record."+node.Content[i].Value); err != nil {
 			return err
 		}
-		if err := sub.Decode(&r.Snapshots); err != nil {
+		if err := sub.Decode(into); err != nil {
 			return err
 		}
 	}
@@ -585,6 +656,10 @@ func configDefaults(c *Config) {
 	c.Record.Snapshots.Enabled = true
 	c.Record.Snapshots.Count = 1
 	c.Record.Snapshots.IntervalS = 2
+	c.Record.Compression = CompressionCfg{
+		AfterHours: 24, MaxHeight: 1080, CRF: 32, Preset: "veryfast",
+		Threads: 2, VaapiDevice: "/dev/dri/renderD128", EncoderPath: defaultEncoderPath,
+	}
 	c.Storage.Enabled = false
 	c.Storage.S3.Endpoint = ""
 	c.Storage.S3.Region = "us-east-1"
@@ -817,6 +892,7 @@ func loadConfig(path string) (*Config, error) {
 		configWarn("config clamped: record.post_detection < 0, using 0", nil)
 		c.Record.PostDetection = 0
 	}
+	clampCompressionConfig(&c.Record.Compression)
 	if c.Server.RetentionDays < 0 {
 		configWarn("config clamped: server.retention_days < 0, using 0 (never prune)", nil)
 		c.Server.RetentionDays = 0

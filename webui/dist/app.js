@@ -1009,6 +1009,17 @@ function visionStatusHTML(st, w) {
   if (!ready && st.vision_error_last) meta.push(esc(String(st.vision_error_last).slice(0, 60)));
   return badge + (meta.length ? " <span class='meta'>" + meta.join(" · ") + "</span>" : "");
 }
+// compressionHTML renders record.compression: state, clips done, space saved.
+function compressionHTML(c) {
+  if (!c || !c.enabled) return pill(false);
+  var meta = [];
+  if (c.running) meta.push("working…");
+  if (c.encoder) meta.push(c.encoder === "vaapi" ? "GPU" : "CPU");
+  meta.push(esc(c.done) + " clip(s)");
+  if (+c.saved_bytes > 0) meta.push(esc(fmtSize(+c.saved_bytes)) + " saved");
+  if (+c.failed > 0) meta.push(esc(c.failed) + " failed");
+  return pill(true) + " <span class='meta'>" + meta.join(" · ") + "</span>";
+}
 function statCard(label, value) {
   return "<div class='stat-card'><div class='stat-label'>" + esc(label) + "</div><div class='stat-value'>" + value + "</div></div>";
 }
@@ -1038,6 +1049,7 @@ function refreshSystemStatus() {
       statCard("Vision (YOLO)", visionStatusHTML(st, wk)) +
       statCard("LLM description", pill(st.llm_enabled === "true" || st.llm_enabled === true) + (st.llm_model ? " <span class='meta'>" + esc(st.llm_model) + "</span>" : "")) +
       statCard("Uptime", esc(fmtUptime(st.uptime))) +
+      statCard("Clip compression", compressionHTML(j.compression)) +
       statCard("Retention", esc(st.retention_days) + " <span class='meta'>days</span>");
     var sbox = document.getElementById("sysStats");
     sbox.innerHTML =

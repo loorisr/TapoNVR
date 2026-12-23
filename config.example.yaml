@@ -89,6 +89,23 @@ record:
   # The rolling buffer is written to RAM (/dev/shm) by default so it never wears
   # the disk; set an explicit path to keep it elsewhere (e.g. on disk).
   buffer_dir: ""
+  # Background compression of older clips (amd64 image only, off by default).
+  # LOSSY AND PERMANENT: the original clip is replaced once the smaller file
+  # was checked. Locked recordings are never touched. Uses the Intel GPU when
+  # the container has access to it (see docker-compose.yml), else the CPU.
+  compression:
+    enabled: false
+    # Keep the original this long before compressing it (0 = right away).
+    after_hours: 24
+    # Reduce taller clips to this height, e.g. 1080 or 720 (0 = keep the size).
+    max_height: 1080
+    # Quality, 18-40: higher = smaller files, less detail.
+    crf: 32
+    # CPU encoder only: speed preset and maximum number of cores.
+    preset: veryfast
+    threads: 2
+    # Intel GPU render node ("" = always use the CPU).
+    vaapi_device: /dev/dri/renderD128
   # Snapshot capture. Disable to stop saving stills (recording still works).
   # count: total snapshots per detection (primary + extras). At least
   # interval_s is enforced between two shots, even when a grab overruns the
