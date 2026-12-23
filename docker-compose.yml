@@ -1,6 +1,10 @@
 services:
   taponvr:
-    build: .
+    build:
+      context: .
+      # Uncomment for the image with the clip encoder and Intel GPU driver
+      # (record.compression), amd64 only. Prebuilt: use the "-gpu" tags.
+      #target: gpu
     image: taponvr:latest
     container_name: taponvr
     restart: unless-stopped
@@ -49,7 +53,8 @@ services:
       #- ./data:/app/data  # then: mkdir -p data && chown -R $(id -u):$(id -g) data
       # Note: the generated go2rtc.yaml lives in /tmp (tmpfs, see tmpfs above),
       # not in /app/data — it is rewritten on every start, nothing to persist.
-    # Optional: Intel GPU for record.compression (otherwise the CPU is used).
+    # Optional, gpu image only: Intel GPU for record.compression (otherwise the
+    # CPU is used).
     # The group is the number printed by: stat -c %g /dev/dri/renderD128
     #devices:
     #  - /dev/dri:/dev/dri

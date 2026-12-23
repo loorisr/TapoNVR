@@ -39,7 +39,7 @@ trap 'rm -rf "$WORK"' EXIT
 cd "$WORK"
 
 fetch() { # url sha256 file
-  curl -fsSL --retry 3 -o "$3" "$1"
+  curl -fsSL --retry 3 --retry-all-errors -o "$3" "$1"
   echo "$2  $3" | sha256sum -c -
 }
 fetch "$X264_URL" "$X264_SHA256" x264.tar.gz
