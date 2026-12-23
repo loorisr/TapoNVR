@@ -89,7 +89,7 @@ record:
   # The rolling buffer is written to RAM (/dev/shm) by default so it never wears
   # the disk; set an explicit path to keep it elsewhere (e.g. on disk).
   buffer_dir: ""
-  # Background compression of older clips (amd64 image only, off by default).
+  # Background compression of older clips (gpu image only, off by default).
   # LOSSY AND PERMANENT: the original clip is replaced once the smaller file
   # was checked. Locked recordings are never touched. Uses the Intel GPU when
   # the container has access to it (see docker-compose.yml), else the CPU.

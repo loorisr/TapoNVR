@@ -87,7 +87,7 @@ func startCompression(app *App) (stop func()) {
 			if err := checkEncoder(app.cfg.Record.Compression.EncoderPath); err != nil {
 				if !warned {
 					warned = true
-					logIt(LWARN, "clip compression is enabled but the encoder is not usable; clips are kept as they are", map[string]string{"encoder": app.cfg.Record.Compression.EncoderPath, "error": err.Error()})
+					logIt(LWARN, "clip compression is enabled but the encoder is not usable; clips are kept as they are", map[string]string{"encoder": app.cfg.Record.Compression.EncoderPath, "error": err.Error(), "hint": "use the -gpu Docker image, or set record.compression.encoder_path"})
 				}
 				continue
 			}
