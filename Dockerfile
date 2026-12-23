@@ -1,4 +1,7 @@
 # syntax=docker/dockerfile:1.29
+# Set by BuildKit for each platform; selects the encoder stage below.
+ARG TARGETARCH
+
 # Builder runs on the build host's native arch and cross-compiles (pure Go, no
 # CGO): multi-arch images need no QEMU emulation for the slow compile step.
 FROM --platform=$BUILDPLATFORM golang:1-alpine AS builder
@@ -70,15 +73,37 @@ RUN apk add --no-cache curl file \
     && chmod +x /out-go2rtc \
     && file /out-go2rtc | grep -q "ELF"
 
+# ---------- clip encoder (record.compression), amd64 only ----------
+# Minimal ffmpeg (x264 + Intel VAAPI) built from pinned sources, plus the Intel
+# media driver. Other architectures get an empty stage: BuildKit then never
+# runs the amd64 one, and compression is simply unavailable there.
+FROM --platform=linux/amd64 debian:trixie-slim AS encoder-amd64
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends build-essential ca-certificates curl nasm pkg-config xz-utils libva-dev libdrm-dev intel-media-va-driver \
+    && rm -rf /var/lib/apt/lists/*
+COPY scripts/build-encoder.sh /build-encoder.sh
+RUN /build-encoder.sh /out
+
+FROM scratch AS encoder-arm64
+WORKDIR /out
+
+FROM scratch AS encoder-arm
+WORKDIR /out
+
+FROM encoder-${TARGETARCH} AS encoder
+
 # ---------- runtime ----------
 # distroless/static:nonroot ships ca-certificates + tzdata + a nonroot user
-# (65532:65532) with no shell or package manager. Both binaries are static,
-# so nothing else is needed at runtime.
-# no ffmpeg: snapshots via ONVIF HTTP (primary) + pure-Go gortsplib+hi264 (IDR-only fallback), recording is Go-native (gortsplib+mpegts/pmp4)
+# (65532:65532) with no shell or package manager. Both binaries are static; the
+# optional clip encoder brings its own libraries.
+# no ffmpeg on the live path: snapshots via ONVIF HTTP (primary) + pure-Go gortsplib+hi264 (IDR-only fallback), recording is Go-native (gortsplib+mpegts/pmp4)
 FROM gcr.io/distroless/static:nonroot
 
 # go2rtc binary from fetch stage (matches stream.go2rtc_path default /usr/bin/go2rtc)
 COPY --from=go2rtc-fetch /out-go2rtc /usr/bin/go2rtc
+
+# Clip encoder (empty except on amd64)
+COPY --from=encoder /out/ /
 
 # App binary
 COPY --from=builder /out/taponvr /usr/local/bin/taponvr

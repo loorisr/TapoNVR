@@ -49,6 +49,12 @@ services:
       #- ./data:/app/data  # then: mkdir -p data && chown -R $(id -u):$(id -g) data
       # Note: the generated go2rtc.yaml lives in /tmp (tmpfs, see tmpfs above),
       # not in /app/data — it is rewritten on every start, nothing to persist.
+    # Optional: Intel GPU for record.compression (otherwise the CPU is used).
+    # The group is the number printed by: stat -c %g /dev/dri/renderD128
+    #devices:
+    #  - /dev/dri:/dev/dri
+    #group_add:
+    #  - "993"
     environment:
       TZ: Europe/Paris
     healthcheck:

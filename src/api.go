@@ -2673,7 +2673,7 @@ func handleSystemStatus(app *App, w http.ResponseWriter, r *http.Request) {
 		`,"last_event":` + strconv.FormatInt(lastEvent, 10) +
 		`,"last_detection":` + strconv.FormatInt(lastDet, 10) +
 		"}"
-	writeJSON(w, 200, `{"status":`+status+`,"stats":`+stats+`,`+workersJSON()+`,"cameras":[`+strings.Join(camArr, ",")+`]}`)
+	writeJSON(w, 200, `{"status":`+status+`,"stats":`+stats+`,`+workersJSON()+`,`+compressionJSON(app)+`,"cameras":[`+strings.Join(camArr, ",")+`]}`)
 }
 
 func handleDetectionMedia(app *App, w http.ResponseWriter, r *http.Request, path string) {
