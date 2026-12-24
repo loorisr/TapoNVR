@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -171,7 +172,7 @@ func TestAuthLimiterIgnoresCredentiallessRequests(t *testing.T) {
 	for i := 0; i < 12; i++ {
 		req := httptest.NewRequest("GET", "/api/status", nil)
 		req.RemoteAddr = ip + ":1234"
-		req.SetBasicAuth("admin", "wrong")
+		req.SetBasicAuth("admin", "wrong"+strconv.Itoa(i))
 		rec := httptest.NewRecorder()
 		authOK(app, rec, req)
 		last = rec.Code

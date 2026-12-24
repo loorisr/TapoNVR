@@ -243,21 +243,19 @@ func TestCameraOverridePersistence(t *testing.T) {
 		delete(holdOverride, "cam0")
 		camOverrideMtx.Unlock()
 	})
-	if err := dbSaveCameraOverride(store, "cam0", "both", sql.NullInt64{Int64: 12, Valid: true}, sql.NullInt64{Int64: 5, Valid: true}); err != nil {
+	// The overrides are made against this YAML baseline.
+	cfg.Cameras[0].DetectionSource = "onvif"
+	var baseline = camBaselineSig(&cfg, &cfg.Cameras[0])
+	if err := dbSaveCameraOverride(store, "cam0", "both", sql.NullInt64{Int64: 12, Valid: true}, sql.NullInt64{Int64: 5, Valid: true}, baseline); err != nil {
 		t.Fatal(err)
 	}
 	// A debounce-only update (empty source) must keep the stored source.
-	if err := dbSaveCameraOverride(store, "cam0", "", sql.NullInt64{Int64: 9, Valid: true}, sql.NullInt64{Int64: 4, Valid: true}); err != nil {
+	if err := dbSaveCameraOverride(store, "cam0", "", sql.NullInt64{Int64: 9, Valid: true}, sql.NullInt64{Int64: 4, Valid: true}, baseline); err != nil {
 		t.Fatal(err)
 	}
 	rows, err := dbLoadCameraOverrides(store)
 	if err != nil || len(rows) != 1 || rows[0].source != "both" {
 		t.Fatalf("debounce-only update changed source: %+v err=%v", rows, err)
-	}
-	cfg.Cameras[0].DetectionSource = "onvif"
-	// The override was made against this YAML baseline.
-	if err := dbSetCameraOverrideBaseline(store, "cam0", camBaselineSig(&cfg, &cfg.Cameras[0])); err != nil {
-		t.Fatal(err)
 	}
 	camOverrideMtx.Lock()
 	delete(debounceOverride, "cam0")
@@ -286,6 +284,14 @@ func TestCameraOverridePersistence(t *testing.T) {
 	}
 	if camDebounceOverridden("cam0") {
 		t.Fatal("stale debounce override applied over edited YAML")
+	}
+	// Nor may a debounce-only change bring the stale source back at next boot.
+	if err := dbSaveCameraOverride(store, "cam0", "", sql.NullInt64{Int64: 3, Valid: true}, sql.NullInt64{}, camBaselineSig(&cfg, &cfg.Cameras[0])); err != nil {
+		t.Fatal(err)
+	}
+	applyStoredCameraOverrides(app)
+	if cfg.Cameras[0].DetectionSource != "rtsp" || getCamDebounce("cam0", 10) != 3 {
+		t.Fatalf("after a debounce-only change: source %q, debounce %d", cfg.Cameras[0].DetectionSource, getCamDebounce("cam0", 10))
 	}
 }
 

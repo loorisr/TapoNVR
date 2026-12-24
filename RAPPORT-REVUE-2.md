@@ -4,7 +4,7 @@
 
 ## 1. Synthèse
 
-Le projet est en bon état : la compilation, `go vet ./src` et `go test -race ./src` passent. Cette revue relève **10 problèmes nouveaux** et quelques améliorations légères. **C1 à C4 sont corrigés depuis le 24/12/2026** (tests dans `src/review2_fixes_test.go`) ; C5 à C10 restent à faire.
+Le projet est en bon état : la compilation, `go vet ./src` et `go test -race ./src` passent. Cette revue relève **10 problèmes nouveaux** et quelques améliorations légères. **Tous sont corrigés depuis le 24/12/2026** (tests dans `src/review2_fixes_test.go` et `src/rtsp_server_test.go` ; C7 a été vérifié dans un navigateur). Les descriptions ci-dessous parlent du code d'avant ces corrections.
 
 « Reproduit » signifie qu'un test, écrit hors du dépôt, a montré le problème. Aucun essai n'a été fait avec une vraie caméra.
 
@@ -14,12 +14,12 @@ Le projet est en bon état : la compilation, `go vet ./src` et `go test -race ./
 | C2 | La purge ne suit pas au-delà de 500 détections par jour | Haute | Reproduit | ✅ |
 | C3 | L'envoi vers MinIO échoue avec la configuration par défaut | Haute (MinIO) | Lecture du code de MinIO, puis essai réel | ✅ |
 | C4 | La détection par PullPoint s'arrête sans prévenir | Haute (PullPoint) | Reproduit en partie | ✅ |
-| C5 | Les messages ONVIF groupés sont mélangés | Moyenne | Reproduit | ⬜ |
-| C6 | YOLO et LLM restent éteints après réactivation | Moyenne | Reproduit (YOLO) | ⬜ |
-| C7 | Le PTZ ne marche pas en appui long sur mobile | Moyenne | Reproduit | ⬜ |
-| C8 | L'arrêt prend 8 s si un onglet de l'interface est ouvert | Moyenne | Reproduit | ⬜ |
-| C9 | La limite d'essais de mot de passe ne bloque pas une attaque | Moyenne | Reproduit | ⬜ |
-| C10 | Les alertes Pushover ont 6 s de retard si YOLO est en panne | Moyenne | Reproduit | ⬜ |
+| C5 | Les messages ONVIF groupés sont mélangés | Moyenne | Reproduit | ✅ |
+| C6 | YOLO et LLM restent éteints après réactivation | Moyenne | Reproduit (YOLO) | ✅ |
+| C7 | Le PTZ ne marche pas en appui long sur mobile | Moyenne | Reproduit | ✅ |
+| C8 | L'arrêt prend 8 s si un onglet de l'interface est ouvert | Moyenne | Reproduit | ✅ |
+| C9 | La limite d'essais de mot de passe ne bloque pas une attaque | Moyenne | Reproduit | ✅ |
+| C10 | Les alertes Pushover ont 6 s de retard si YOLO est en panne | Moyenne | Reproduit | ✅ |
 
 ## 2. Priorité haute
 
@@ -127,16 +127,20 @@ Le projet est en bon état : la compilation, `go vet ./src` et `go test -race ./
 
 ## 4. Améliorations légères
 
-- **« Delete ALL »** supprime aussi les enregistrements verrouillés, sans le dire (`handleDetectionDelete`, `src/api.go`). Les épargner, ou l'écrire dans la confirmation.
-- **Tampon vidéo :** si go2rtc est absent au démarrage, il reste branché directement sur la caméra (`src/records.go:392`).
-- **Mode `event` :** une erreur d'extraction du DTS est ignorée, ce qui peut fausser les temps du clip (`src/records.go:1460`).
-- **Réglage par caméra :** une ancienne source de détection abandonnée peut revenir après un simple changement de `debounce_s` (`src/store.go:267`). Reproduit au niveau de la base.
-- **Qualité du code :** `golangci-lint` signale 71 points, surtout des erreurs non vérifiées, du code inutilisé et deux API dépréciées (`rtph264.Decoder.Decode`, `ReverseProxy.Director`).
-- **Interface :** les textes mélangent français et anglais.
+Toutes sont faites.
 
-## 5. Ordre conseillé
+- **« Delete ALL »** supprimait aussi les enregistrements verrouillés, sans le dire. Il les garde, et indique combien.
+- **Tampon vidéo :** si go2rtc était absent au démarrage, il restait branché directement sur la caméra. Il repasse par go2rtc dès que celui-ci répond.
+- **Mode `event` :** une erreur d'extraction du DTS était ignorée, ce qui faussait les temps du clip (0,4 s au lieu de 3 s dans le test). Les images illisibles sont écartées et signalées dans le log.
+- **Réglage par caméra :** une ancienne source de détection abandonnée pouvait revenir après un simple changement de `debounce_s`.
+- **Qualité du code :** `golangci-lint` signalait 71 points. Il n'en reste aucun avec les réglages de `.golangci.yml`.
+- **Interface :** les textes mélangeaient français et anglais. Tout est en anglais.
 
-1. ✅ C1 et C2 : perte de données et disque qui se remplit.
-2. ✅ C3 et C4 : pannes silencieuses, selon l'installation.
-3. C10, C8, C6, C7, C5 : corrections courtes et localisées.
-4. C9 : après avoir choisi le comportement voulu.
+## 5. Corrigé en plus
+
+- **Direct visible depuis un autre site :** une page web ouverte dans le même navigateur pouvait se connecter au WebSocket du direct avec le mot de passe mémorisé. Ces connexions sont refusées.
+- **Envoi S3 :** un envoi de plus de 5 min était abandonné puis repris sans fin, et l'arrêt d'un enregistrement manuel attendait son envoi.
+- **Liste des enregistrements :** seuls les 500 derniers étaient accessibles. Elle est paginée, et un événement ouvre aussi les plus anciens.
+- **Version :** l'image connaît sa version (`--version`, log de démarrage, onglet Status).
+- **CI :** les tests tournent aussi sur les pull requests, avec un essai du véritable encodeur.
+- **`update-deps.sh`** signale les nouvelles versions de ffmpeg et de x264.

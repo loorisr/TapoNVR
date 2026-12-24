@@ -273,7 +273,7 @@ func encodeRGBAJPEG(img *image.RGBA, maxPx int) ([]byte, error) {
 		var b = img.Bounds()
 		var w, h = b.Dx(), b.Dy()
 		if w > maxPx || h > maxPx {
-			var nw, nh = w, h
+			var nw, nh int
 			if w >= h {
 				nw = maxPx
 				nh = (h*maxPx + w/2) / w

@@ -22,7 +22,6 @@ import (
 
 type DB struct {
 	db *sql.DB
-	mu sync.Mutex
 }
 
 // idBase36 returns a short unique id.
@@ -260,24 +259,16 @@ type cameraOverrideRow struct {
 }
 
 // dbSaveCameraOverride persists the effective per-camera tuning. NULL
-// debounce/hold mean "inherit the global config". An empty source keeps the
-// previously stored source (a debounce-only update must not pin the YAML
-// detection.source forever).
-func dbSaveCameraOverride(store *DB, camID string, source string, debounce sql.NullInt64, hold sql.NullInt64) error {
+// debounce/hold mean "inherit the global config". baseline is the YAML signature
+// (camBaselineSig) the override is made against. An empty source keeps the
+// stored one (a debounce-only update must not pin the YAML detection.source
+// forever), unless config.yaml changed since: boot dropped it, and it must not
+// come back under the new baseline.
+func dbSaveCameraOverride(store *DB, camID string, source string, debounce sql.NullInt64, hold sql.NullInt64, baseline string) error {
 	if store == nil || store.db == nil {
 		return nil
 	}
-	_, err := store.db.Exec("INSERT INTO camera_overrides(camera_id,source,debounce_s,hold_s,updated_at) VALUES(?,?,?,?,?) ON CONFLICT(camera_id) DO UPDATE SET source=CASE WHEN excluded.source<>'' THEN excluded.source ELSE camera_overrides.source END, debounce_s=excluded.debounce_s, hold_s=excluded.hold_s, updated_at=excluded.updated_at", camID, source, debounce, hold, time.Now().Unix())
-	return err
-}
-
-// dbSetCameraOverrideBaseline records the YAML signature (camera name +
-// YAML source/debounce/hold) the override was made against.
-func dbSetCameraOverrideBaseline(store *DB, camID string, baseline string) error {
-	if store == nil || store.db == nil {
-		return nil
-	}
-	_, err := store.db.Exec("UPDATE camera_overrides SET baseline=? WHERE camera_id=?", baseline, camID)
+	_, err := store.db.Exec("INSERT INTO camera_overrides(camera_id,source,debounce_s,hold_s,updated_at,baseline) VALUES(?,?,?,?,?,?) ON CONFLICT(camera_id) DO UPDATE SET source=CASE WHEN excluded.source<>'' THEN excluded.source WHEN COALESCE(camera_overrides.baseline,'')=excluded.baseline THEN camera_overrides.source ELSE '' END, debounce_s=excluded.debounce_s, hold_s=excluded.hold_s, updated_at=excluded.updated_at, baseline=excluded.baseline", camID, source, debounce, hold, time.Now().Unix(), baseline)
 	return err
 }
 
@@ -1059,12 +1050,8 @@ func dbApplyVisionExclusion(store *DB, detID string, snapIndex int, overrides ma
 	return nil
 }
 
-func listOnvifEvents(store *DB, from int64, to int64, camera string, dtype string) ([]OnvifEvent, error) {
-	return listOnvifEventsPage(store, from, to, camera, dtype, 1000, 0)
-}
-
-// listOnvifEventsPage is listOnvifEvents with limit/offset pagination (the
-// table can hold tens of thousands of raw events). limit <= 0 uses 1000,
+// listOnvifEventsPage lists raw events, newest first, with limit/offset (the
+// table can hold tens of thousands of them). limit <= 0 uses 1000,
 // capped at 5000; offset <= 0 starts at the newest row.
 func listOnvifEventsPage(store *DB, from int64, to int64, camera string, dtype string, limit int, offset int) ([]OnvifEvent, error) {
 	var out []OnvifEvent

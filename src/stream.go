@@ -530,17 +530,20 @@ func monitorGo2rtc(app *App, cmd *exec.Cmd, done chan struct{}, started time.Tim
 // and the WebSocket WebRTC signaling channel).
 func streamProxyReverse(app *App) *httputil.ReverseProxy {
 	var target = &url.URL{Scheme: "http", Host: fmt.Sprintf("127.0.0.1:%d", app.cfg.Stream.Port)}
-	var rp = httputil.NewSingleHostReverseProxy(target)
-	rp.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
-		writeJSON(w, 502, "{\"error\":\""+escapeJSON("stream unavailable; is go2rtc running?")+"\"}")
+	return &httputil.ReverseProxy{
+		// Rewrite /stream/X -> /api/X on go2rtc.
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.SetURL(target)
+			pr.Out.URL.Path = "/api/" + strings.TrimPrefix(pr.In.URL.Path, "/stream/")
+			pr.Out.URL.RawPath = ""
+			pr.Out.Host = pr.In.Host
+			pr.Out.Header["X-Forwarded-For"] = pr.In.Header["X-Forwarded-For"]
+			pr.SetXForwarded()
+		},
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			writeJSON(w, 502, "{\"error\":\""+escapeJSON("stream unavailable; is go2rtc running?")+"\"}")
+		},
 	}
-	// Rewrite /stream/X -> /api/X on go2rtc.
-	var director = rp.Director
-	rp.Director = func(req *http.Request) {
-		director(req)
-		req.URL.Path = "/api/" + strings.TrimPrefix(req.URL.Path, "/stream/")
-	}
-	return rp
 }
 
 // streamProxy is built at startup.
@@ -598,6 +601,10 @@ func isCamID(s string) bool {
 
 // handleStream serves the /stream/ prefix through the go2rtc reverse proxy.
 func handleStream(w http.ResponseWriter, r *http.Request) {
+	if !csrfOK(r) {
+		writeJSON(w, 403, "{\"error\":\"cross-site request rejected\"}")
+		return
+	}
 	if !streamProxyAllowed(r) {
 		writeJSON(w, 403, "{\"error\":\"stream endpoint not allowed\"}")
 		return

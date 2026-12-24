@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -110,13 +111,6 @@ func (d *onvifDevice) profileToken() string {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return d.profile
-}
-
-// mediaEndpoint returns the cached media service XAddr ("" when unknown).
-func (d *onvifDevice) mediaEndpoint() string {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return d.mediaX
 }
 
 // ptzEndpoint returns the cached PTZ service XAddr ("" when unknown).
@@ -479,7 +473,7 @@ func httpGetDigest(uri, user, pass string, timeout time.Duration) ([]byte, strin
 	// RFC 7616: MD5 and SHA-256 (each with the optional -sess variant) are what
 	// cameras actually use. Anything else fails loudly instead of silently
 	// computing a response the camera will refuse.
-	var hash = md5Hex
+	var hash func(string) string
 	var algoLower = strings.ToLower(algo)
 	switch strings.TrimSuffix(algoLower, "-sess") {
 	case "", "md5":
@@ -818,17 +812,27 @@ func onvifTopicType(topic string) string {
 	return ""
 }
 
-// onvifEventActive parses an ONVIF Notify body and reports the detection type
-// when the notification is a positive (State=true) motion/person/vehicle/pet
-// event. Tapo cameras send a Payload with a Topic (e.g.
-// tns1:RuleEngine/CellMotionDetector/Motion) and a SimpleItem State=true.
-func onvifEventActive(raw []byte) (string, bool) {
-	if raw == nil || len(raw) == 0 {
-		return "", false
-	}
+// onvifNotif is what one notification message says about a detection type.
+type onvifNotif struct {
+	dtype  string // "" = every type (an end event that names none)
+	active bool
+}
+
+// onvifNotifications parses an ONVIF Notify body or PullMessages response,
+// which can carry several messages, and returns those about detections, in
+// order. Tapo cameras send a Topic (e.g. tns1:RuleEngine/CellMotionDetector/Motion)
+// and a SimpleItem State=true.
+func onvifNotifications(raw []byte) []onvifNotif {
+	var out []onvifNotif
 	var topic string
 	var data []xmlSimpleItem
-	inTopic := false
+	var flush = func() {
+		if n, ok := onvifMessageState(topic, data); ok {
+			out = append(out, n)
+		}
+		topic, data = "", nil
+	}
+	var inTopic, inMessage bool
 	// Only <tt:Data> items describe the event state. <tt:Source> carries
 	// tokens such as Rule or VideoSourceConfigurationToken (and a rule named
 	// "People…"), which must not participate in typing or state detection.
@@ -838,11 +842,14 @@ func onvifEventActive(raw []byte) (string, bool) {
 	for {
 		tok, err := dec.Token()
 		if err != nil {
-			break // EOF or parse error: fall through using collected data
+			break // EOF or parse error: keep the messages read so far
 		}
 		switch el := tok.(type) {
 		case xml.StartElement:
 			switch el.Name.Local {
+			case "NotificationMessage":
+				flush()
+				inMessage = true
 			case "Topic":
 				inTopic = true
 				topicSb.Reset()
@@ -869,6 +876,9 @@ func onvifEventActive(raw []byte) (string, bool) {
 			}
 		case xml.EndElement:
 			switch el.Name.Local {
+			case "NotificationMessage":
+				flush()
+				inMessage = false
 			case "Topic":
 				if inTopic {
 					inTopic = false
@@ -881,6 +891,15 @@ func onvifEventActive(raw []byte) (string, bool) {
 			}
 		}
 	}
+	if !inMessage { // body without the standard wrapper: one message
+		flush()
+	}
+	return out
+}
+
+// onvifMessageState types one message. ok is false when it says nothing about
+// a detection.
+func onvifMessageState(topic string, data []xmlSimpleItem) (n onvifNotif, ok bool) {
 	var dtype = onvifTopicType(topic)
 	if dtype == "" {
 		// No recognized topic; infer the type from Data item names only
@@ -904,6 +923,9 @@ func onvifEventActive(raw []byte) (string, bool) {
 			}
 		}
 	}
+	if dtype == "" && topic != "" {
+		return onvifNotif{}, false // tampering, relay, storage...
+	}
 	// A detection requires a "true" state item.
 	for _, it := range data {
 		// ONVIF boolean state items are named variously: "State"/"Active"
@@ -914,20 +936,63 @@ func onvifEventActive(raw []byte) (string, bool) {
 		// that never cleared (and could re-arm Pushover on the way out).
 		// Any true state item wins over a false one in the same message.
 		if onvifStateItem(it.Name) && strings.EqualFold(it.Value, "true") {
-			return dtype, true
+			return onvifNotif{dtype, true}, dtype != ""
 		}
 	}
 	for _, it := range data {
 		// Explicit false ends the event: not a fresh detection.
 		if onvifStateItem(it.Name) && strings.EqualFold(it.Value, "false") {
-			return dtype, false
+			return onvifNotif{dtype, false}, true
 		}
 	}
 	// Some Tapo firmwares only emit the true notification without a State item.
-	if topic != "" && dtype != "" {
-		return dtype, true
+	if topic != "" {
+		return onvifNotif{dtype, true}, true
 	}
-	return dtype, false
+	return onvifNotif{dtype, false}, dtype != ""
+}
+
+// onvifActiveGrace is how long an active type survives the end of another one.
+// Past it, the end of any type ends them all: some firmwares never send the end
+// of a person or vehicle event, and every later clip would run to its limit.
+const onvifActiveGrace = 10 * time.Second
+
+// onvifActiveTypes holds, per camera, when each active type was last reported.
+var onvifActiveMtx sync.Mutex
+var onvifActiveTypes = map[string]map[string]time.Time{}
+
+// onvifTrackActive updates the camera's active flag from one message.
+func onvifTrackActive(camID string, n onvifNotif, now time.Time) {
+	onvifActiveMtx.Lock()
+	defer onvifActiveMtx.Unlock()
+	var types = onvifActiveTypes[camID]
+	if types == nil {
+		types = map[string]time.Time{}
+		onvifActiveTypes[camID] = types
+	}
+	if n.active {
+		types[n.dtype] = now
+	} else {
+		for t, last := range types {
+			if n.dtype == "" || t == n.dtype || now.Sub(last) > onvifActiveGrace {
+				delete(types, t)
+			}
+		}
+	}
+	setCamActive(camID, len(types) > 0)
+}
+
+// onvifApplyNotifications updates the camera's active flag from every message
+// of raw, in order, and returns the detection types that started.
+func onvifApplyNotifications(camID string, raw []byte) []string {
+	var started []string
+	for _, n := range onvifNotifications(raw) {
+		onvifTrackActive(camID, n, time.Now())
+		if n.active && !slices.Contains(started, n.dtype) {
+			started = append(started, n.dtype)
+		}
+	}
+	return started
 }
 
 // onvifStateItem reports whether a Data SimpleItem carries the event state.
@@ -1034,25 +1099,27 @@ func onvifPullLoop(app *App, cam *CameraCfg, camID string, sub *pullSub, grace t
 
 // onvifPullEvent handles the notifications of one PullMessages response.
 func onvifPullEvent(app *App, cam *CameraCfg, camID string, raw []byte) {
-	var dtype, active = onvifEventActive(raw)
-	if dtype != "" {
-		setCamActive(camID, active)
-	} else if !active {
-		// no recognized topic but explicit false -> clear active
-		setCamActive(camID, false)
-	}
-	if !active || dtype == "" {
+	var types = onvifApplyNotifications(camID, raw)
+	if len(types) == 0 {
 		return
 	}
 	// Same backpressure as the webhook path: when the camera's handlers are
 	// all busy, drop (and log) instead of queueing.
 	if !onvifEventTryAcquire(camID) {
-		logIt(LWARN, "onvif detection dropped (camera busy)", map[string]string{"camera": cam.Name, "type": dtype})
+		logIt(LWARN, "onvif detection dropped (camera busy)", map[string]string{"camera": cam.Name, "type": strings.Join(types, ",")})
 		return
 	}
 	defer onvifEventRelease(camID)
-	if handleRawOnvifEvent(app, camID, cam.Name, dtype, recordingsSource(app, cam, camID)) {
-		logIt(LINFO, "onvif detection", map[string]string{"camera": cam.Name, "type": dtype})
+	onvifHandleTypes(app, cam, camID, types)
+}
+
+// onvifHandleTypes records the detections of one notification body.
+func onvifHandleTypes(app *App, cam *CameraCfg, camID string, types []string) {
+	var src = recordingsSource(app, cam, camID)
+	for _, dtype := range types {
+		if handleRawOnvifEvent(app, camID, cam.Name, dtype, src) {
+			logIt(LINFO, "onvif detection", map[string]string{"camera": cam.Name, "type": dtype})
+		}
 	}
 }
 
@@ -1570,17 +1637,9 @@ func handleOnvifNotify(app *App, w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, "{\"ok\":false}")
 		return
 	}
-	var dtype, active = onvifEventActive(body)
 	var camID = fmt.Sprintf("cam%d", idx)
-	var camName = app.cfg.Cameras[idx].Name
-	if dtype != "" {
-		setCamActive(camID, active)
-	} else if !active {
-		setCamActive(camID, false)
-	}
-	if dtype != "" && active {
+	if types := onvifApplyNotifications(camID, body); len(types) > 0 {
 		var cam = &app.cfg.Cameras[idx]
-		var src = recordingsSource(app, cam, camID)
 		// Record off the request goroutine: collectDetection grabs snapshots
 		// (several seconds) and would make the camera's webhook POST time out
 		// and retry, producing duplicate detections. The camera only needs a
@@ -1588,16 +1647,14 @@ func handleOnvifNotify(app *App, w http.ResponseWriter, r *http.Request) {
 		// below bound how many handlers can pile up; excess events are
 		// dropped with a 429 instead of spawning unbounded goroutines.
 		if !onvifEventTryAcquire(camID) {
-			logIt(LWARN, "onvif detection dropped (camera busy)", map[string]string{"camera": camName, "type": dtype})
+			logIt(LWARN, "onvif detection dropped (camera busy)", map[string]string{"camera": cam.Name, "type": strings.Join(types, ",")})
 			writeJSON(w, 429, "{\"error\":\"camera busy\"}")
 			return
 		}
-		go func(camID string, camName string, dtype string, src string) {
+		go func() {
 			defer onvifEventRelease(camID)
-			if handleRawOnvifEvent(app, camID, camName, dtype, src) {
-				logIt(LINFO, "onvif detection", map[string]string{"camera": camName, "type": dtype})
-			}
-		}(camID, camName, dtype, src)
+			onvifHandleTypes(app, cam, camID, types)
+		}()
 	}
 	writeJSON(w, 200, "{\"ok\":true}")
 }

@@ -279,6 +279,11 @@ func compressClip(ctx context.Context, app *App, id string, clip string) (before
 	if err := os.Chmod(tmp, st.Mode().Perm()); err != nil {
 		return before, after, err
 	}
+	// On disk before it replaces the original: a power cut must leave one of
+	// the two intact.
+	if err := syncFile(tmp); err != nil {
+		return before, after, err
+	}
 	// Claim the row first: it fails when the recording was locked, deleted or
 	// given another clip while the encoder was running. A crash right after
 	// this only leaves an uncompressed clip marked as done, whereas swapping
@@ -302,6 +307,19 @@ func compressClip(ctx context.Context, app *App, id string, clip string) (before
 		_ = dbSetSize(app.db, id, detectionSize(det))
 	}
 	return before, after, nil
+}
+
+// syncFile forces a file written by another process to disk.
+func syncFile(path string) error {
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
 }
 
 // encodeClip encodes and verifies in -> out, on the GPU when it is available

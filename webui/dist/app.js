@@ -177,10 +177,24 @@ function makePtzPad(c) {
     b.type = "button";
     b.className = "p-btn " + cls;
     b.textContent = label;
-    b.onmousedown = function (e) { e.preventDefault(); ptz(c.id, "move", pan, tilt); };
-    b.onmouseup = function (e) { e.preventDefault(); ptz(c.id, "stop"); };
-    b.onmouseleave = function (e) { if (e.buttons) ptz(c.id, "stop"); };
-    b.onclick = function (e) { e.preventDefault(); };
+    // Pointer events cover mouse, touch and pen: the camera moves while the
+    // button is held. Mouse events alone reach a touch screen on release only.
+    var held = false, moving;
+    b.onpointerdown = function (e) {
+      if (e.button !== 0 || held) return;
+      held = true;
+      // Keep getting this pointer's events wherever it is released.
+      try { b.setPointerCapture(e.pointerId); } catch (err) {}
+      moving = ptz(c.id, "move", pan, tilt);
+    };
+    var release = function () {
+      if (!held) return;
+      held = false;
+      // After the move, or a short tap could stop first and move for good.
+      moving.then(function () { ptz(c.id, "stop"); });
+    };
+    b.onpointerup = b.onpointercancel = b.onlostpointercapture = release;
+    b.oncontextmenu = function (e) { e.preventDefault(); }; // long press
     return b;
   };
   pad.appendChild(btn("▲", "up", 0, 0.8));
@@ -409,7 +423,7 @@ function refreshVisionDetail(d){
   if(!v || (v.count===0 && !v.error)){ el.hidden=true; return; }
   el.hidden=false;
   var head=document.createElement("div"); head.className="meta";
-  head.textContent=v.count>0?("👁 YOLO: "+v.count+" objet(s) · top "+(v.top||"—")+" · "+v.ms+" ms"):("👁 YOLO: "+(v.error||"pas de résultat"));
+  head.textContent=v.count>0?("👁 YOLO: "+v.count+" object(s) · top "+(v.top||"—")+" · "+v.ms+" ms"):("👁 YOLO: "+(v.error||"no result"));
   el.appendChild(head);
   if(v.detections && v.detections.length){
     var ul=document.createElement("div"); ul.className="meta";
@@ -443,13 +457,13 @@ function refreshVisionDetail(d){
     });
     el.appendChild(ul);
   }
-  var btn=document.createElement("button"); btn.className="btn-sm"; btn.textContent="↻ Re-analyser";
+  var btn=document.createElement("button"); btn.className="btn-sm"; btn.textContent="↻ Re-analyze";
   btn.onclick=function(){
-    btn.disabled=true; btn.textContent="… analyse";
+    btn.disabled=true; btn.textContent="… analyzing";
     fetch("/api/detections/"+encodeURIComponent(d.id)+"/vision",{method:"POST",headers:headers()})
       .then(function(r){ return r.json().then(function(j){ return {ok:r.ok,body:j}; }); })
       .then(function(res){
-        if(!res.ok) throw new Error((res.body&&res.body.error)||"analyse failed");
+        if(!res.ok) throw new Error((res.body&&res.body.error)||"analysis failed");
         if(res.body&&res.body.queued){
           // Workers saturated: queued server-side, result lands on refresh.
           btn.textContent="⏳ en file";
@@ -462,8 +476,8 @@ function refreshVisionDetail(d){
         if(curDetail===d) refreshVisionDetail(d);
         refreshRecordings();
       })
-      .catch(function(e){ toast("Vision re-analyse failed: "+e.message, "error"); })
-      .finally(function(){ btn.disabled=false; btn.textContent="↻ Re-analyser"; });
+      .catch(function(e){ toast("Vision re-analysis failed: "+e.message, "error"); })
+      .finally(function(){ btn.disabled=false; btn.textContent="↻ Re-analyze"; });
   };
   el.appendChild(btn);
 }
@@ -635,11 +649,11 @@ function _imgFallback(img, label) {
   img.onerror = function () {
     img.onerror = null;
     img.removeAttribute("src");
-    img.alt = label || "média manquant";
+    img.alt = label || "missing media";
     img.style.background = "#3a424c";
     img.style.minHeight = "80px";
     img.style.display = "block";
-    img.title = label || "média manquant";
+    img.title = label || "missing media";
   };
 }
 function showLightbox(src) {
@@ -651,7 +665,7 @@ function showLightbox(src) {
   lb.className = "lightbox";
   lb.onclick = hideLightbox;
   var img = document.createElement("img");
-  _imgFallback(img, "média manquant");
+  _imgFallback(img, "missing media");
   img.src = src;
   img.alt = "snapshot large";
   img.onclick = function (e) { e.stopPropagation(); };
@@ -1053,6 +1067,7 @@ function refreshSystemStatus() {
       statCard("Vision (YOLO)", visionStatusHTML(st, wk)) +
       statCard("LLM description", pill(st.llm_enabled === "true" || st.llm_enabled === true) + (st.llm_model ? " <span class='meta'>" + esc(st.llm_model) + "</span>" : "")) +
       statCard("Uptime", esc(fmtUptime(st.uptime))) +
+      statCard("Version", esc(st.version || "-")) +
       statCard("Clip compression", compressionHTML(j.compression)) +
       statCard("Retention", esc(st.retention_days) + " <span class='meta'>days</span>");
     var sbox = document.getElementById("sysStats");
@@ -1295,7 +1310,7 @@ function renderEvents(list){
       var gid=row._gid;
       var hasGroup=gid!=='-'&&gid!=='';
       var tr=document.createElement("tr");
-      if(hasGroup){ tr.style.cursor='pointer'; tr.title='Go to recording '+gid.slice(0,8); tr.onclick=function(){ switchTab('recordings'); api("/api/detections").then(function(all){ var found=null; for(var i=0;i<all.length;i++) if(all[i].id===gid){found=all[i];break;} if(found) showDetail(found,'snapshots'); }).catch(function(){}); }; }
+      if(hasGroup){ tr.style.cursor='pointer'; tr.title='Go to recording '+gid.slice(0,8); tr.onclick=function(){ openRecording(gid); }; }
       var tdTime=document.createElement("td"); tdTime.textContent=ts?new Date(ts*1000).toLocaleString():"-";
       var tdName=document.createElement("td"); tdName.textContent=d.camera_name;
       var tdType=document.createElement("td"); tdType.innerHTML=_eventsGroupBy?detectionBadgesHTML(row._types||[d.type]):("<span class='badge'>"+esc(detectionLabel(d.type))+"</span>");
@@ -1317,6 +1332,12 @@ function renderEvents(list){
   }
   table.appendChild(tbody); box.appendChild(table);
 }
+// openRecording shows one recording from its id, however old it is.
+function openRecording(id){
+  api("/api/detections/"+encodeURIComponent(id))
+    .then(function(d){ switchTab('recordings'); refreshRecordings(); showDetail(d,'snapshots'); })
+    .catch(function(e){ toast(e.message==="not found" ? "This recording no longer exists." : "Could not open the recording: "+e.message, "error"); });
+}
 // ---------- recordings filters (shared table + grid) ----------
 var _recFilter = {camera:"", type:"", from:"", to:"", day:"", label:"", has_vision:""};
 function recQuery(){
@@ -1335,7 +1356,48 @@ function recQuery(){
   }
   return "/api/detections"+(p.length?"?"+p.join("&"):"");
 }
-function refreshRecordings(){ api(recQuery()).then(function(l){ renderDetections(l); renderRecordingsGrid(l); }).catch(function(){}); }
+// The list is shown one page at a time, newest first.
+var REC_PAGE = 500;
+var _recPage = {query: "", offset: 0, total: 0, seq: 0};
+function refreshRecordings(){
+  var q = recQuery();
+  if(q !== _recPage.query){ _recPage.query = q; _recPage.offset = 0; } // filter changed
+  var offset = _recPage.offset, seq = ++_recPage.seq;
+  fetch(q + (q.indexOf("?") >= 0 ? "&" : "?") + "limit=" + REC_PAGE + "&offset=" + offset, { headers: headers() })
+    .then(function(r){
+      if(!r.ok) throw new Error("request failed " + r.status);
+      _recPage.total = parseInt(r.headers.get("X-Total-Count"), 10) || 0;
+      return r.json();
+    })
+    .then(function(l){
+      if(seq !== _recPage.seq) return; // a newer request is on its way
+      if(!l.length && offset > 0){ // the page emptied (deletions): back to the last one
+        _recPage.offset = Math.max(0, Math.min(offset - REC_PAGE, Math.floor((_recPage.total - 1) / REC_PAGE) * REC_PAGE));
+        refreshRecordings();
+        return;
+      }
+      renderDetections(l); renderRecordingsGrid(l); renderRecPagers(l.length);
+    }).catch(function(){});
+}
+function renderRecPagers(shown){
+  var first = _recPage.offset + 1, last = _recPage.offset + shown, total = Math.max(_recPage.total, last);
+  document.getElementById("detCount").textContent = total + " detection(s)";
+  document.querySelectorAll(".rec-pager").forEach(function(box){
+    box.innerHTML = "";
+    box.hidden = total <= REC_PAGE;
+    if(box.hidden) return;
+    var add = function(label, offset, enabled){
+      var b = document.createElement("button"); b.className = "btn-sm"; b.type = "button";
+      b.textContent = label; b.disabled = !enabled;
+      b.onclick = function(){ _recPage.offset = offset; refreshRecordings(); document.getElementById("tab-recordings").scrollIntoView(); };
+      box.appendChild(b);
+    };
+    add("‹ Newer", Math.max(0, _recPage.offset - REC_PAGE), _recPage.offset > 0);
+    var txt = document.createElement("span"); txt.className = "meta"; txt.textContent = first + "–" + last + " of " + total;
+    box.appendChild(txt);
+    add("Older ›", _recPage.offset + REC_PAGE, last < total);
+  });
+}
 var _lastRecList=[];
 function buildRecFilterBar(full){
   // Table view has a per-column filter row (date/camera/type), so it only
@@ -1367,7 +1429,7 @@ function buildRecFilterBar(full){
     var fVis=document.createElement("label"); fVis.className="fld"; fVis.style.display="inline-flex"; fVis.style.alignItems="center"; fVis.style.gap="4px";
     var chkV=document.createElement("input"); chkV.type="checkbox"; chkV.checked=!!_recFilter.has_vision;
     chkV.onchange=function(){ _recFilter.has_vision=chkV.checked?"1":""; refreshRecordings(); };
-    fVis.appendChild(chkV); fVis.appendChild(document.createTextNode("👁 analysés")); bar.appendChild(fVis);
+    fVis.appendChild(chkV); fVis.appendChild(document.createTextNode("👁 analyzed")); bar.appendChild(fVis);
   }
   var fFrom=document.createElement("label"); fFrom.className="fld"; fFrom.textContent="From";
   var inFrom=document.createElement("input"); inFrom.type="datetime-local"; inFrom.value=_recFilter.from||"";
@@ -1439,7 +1501,7 @@ function renderRecordingsGrid(list){
     var card=document.createElement("div"); card.className="rec-card";
     var thumb=document.createElement("div"); thumb.className="rec-thumb"; thumb.onclick=function(){ showDetail(d,'snapshots'); };
     var img;
-    if (d.snapshot) { img=document.createElement("img"); _imgFallback(img, "snapshot manquant"); img.src=visionBoxesURL(d, d.snapshot, 480); img.alt="snapshot"; img.loading="lazy"; }
+    if (d.snapshot) { img=document.createElement("img"); _imgFallback(img, "missing snapshot"); img.src=visionBoxesURL(d, d.snapshot, 480); img.alt="snapshot"; img.loading="lazy"; }
     else { img=document.createElement("div"); img.className="meta"; img.style.cssText="display:flex;align-items:center;justify-content:center;height:100%;min-height:120px"; img.textContent="no snapshot"; }
     var badge=document.createElement("span"); badge.className="rec-badge"; badge.style.cssText="display:inline-flex;flex-wrap:wrap;gap:4px;max-width:calc(100% - 16px)";
     sortDetectionTypes(detectionTypeList(d)).forEach(function(t){ var b=document.createElement("span"); b.className="badge"; b.textContent=detectionLabel(t); badge.appendChild(b); });
@@ -1451,11 +1513,11 @@ function renderRecordingsGrid(list){
     var info=document.createElement("div"); info.className="rec-info";
     var title=document.createElement("div"); title.className="rec-title"; title.innerHTML=esc(d.camera_name)+" <span class='mono' style='color:#9da7b3'>"+esc(d.camera_id)+"</span>";
     var meta1=document.createElement("div"); meta1.className="meta"; meta1.textContent=new Date(d.started_at*1000).toLocaleString()+" • "+fmtDuration(duration)+" • "+fmtSize(d.size);
-    var meta2=document.createElement("div"); meta2.className="meta"; meta2.textContent=(d.snapshots?d.snapshots.length:1)+" snapshots • "+(d.clip?"video":(d.clip_pending?"⏳ assemblage…":"no video"))+(d.locked?" • 🔒 verrouillé":"")+(d.uploaded?" • ☁️ S3":"")+(vb?" • "+vb:"")+(bb?" • "+bb:"");
+    var meta2=document.createElement("div"); meta2.className="meta"; meta2.textContent=(d.snapshots?d.snapshots.length:1)+" snapshots • "+(d.clip?"video":(d.clip_pending?"⏳ assembling…":"no video"))+(d.locked?" • 🔒 locked":"")+(d.uploaded?" • ☁️ S3":"")+(vb?" • "+vb:"")+(bb?" • "+bb:"");
     var actions=document.createElement("div"); actions.className="rec-actions";
     var btnSnap=document.createElement("button"); btnSnap.className="btn-sm"; btnSnap.textContent="Snapshots"; btnSnap.onclick=function(e){ e.stopPropagation(); showDetail(d,'snapshots'); };
-    var btnVid=document.createElement("button"); btnVid.className="btn-sm"; btnVid.textContent=d.clip?"Video":(d.clip_pending?"⏳ assemblage…":"Video"); btnVid.disabled=!d.clip; btnVid.title=d.clip?"":(d.clip_pending?"Clip en cours d'assemblage":"Pas de vidéo pour cet enregistrement"); btnVid.onclick=function(e){ e.stopPropagation(); showDetail(d,'video'); };
-    var lab=document.createElement("label"); lab.className="btn-sm"; lab.style.display="inline-flex"; lab.style.alignItems="center"; lab.style.gap="4px"; lab.style.cursor="pointer"; lab.title="Verrouiller — exclu du prune"; var chk2=document.createElement("input"); chk2.type="checkbox"; chk2.checked=!!d.locked; chk2.onchange=function(){
+    var btnVid=document.createElement("button"); btnVid.className="btn-sm"; btnVid.textContent=d.clip?"Video":(d.clip_pending?"⏳ assembling…":"Video"); btnVid.disabled=!d.clip; btnVid.title=d.clip?"":(d.clip_pending?"Clip being assembled":"No video for this recording"); btnVid.onclick=function(e){ e.stopPropagation(); showDetail(d,'video'); };
+    var lab=document.createElement("label"); lab.className="btn-sm"; lab.style.display="inline-flex"; lab.style.alignItems="center"; lab.style.gap="4px"; lab.style.cursor="pointer"; lab.title="Lock: never deleted automatically"; var chk2=document.createElement("input"); chk2.type="checkbox"; chk2.checked=!!d.locked; chk2.onchange=function(){
       var next=!d.locked;
       chk2.disabled=true;
       fetch("/api/detections/"+encodeURIComponent(d.id)+"/lock",{method:"POST",headers:headers(),body:JSON.stringify({locked:next})})
@@ -1500,9 +1562,13 @@ document.getElementById("s3retry").onclick = function () {
 };
 
 document.getElementById("delAll").onclick = function () {
-  if (!confirm("Delete ALL detections (snapshots + clips)?")) return;
+  if (!confirm("Delete ALL detections (snapshots + clips), whatever the filter? Locked recordings are kept.")) return;
   fetch("/api/detections", { method: "DELETE", headers: headers() })
-    .then(function (r) { if (!r.ok) throw new Error("delete failed " + r.status); refreshRecordings(); })
+    .then(function (r) { if (!r.ok) throw new Error("delete failed " + r.status); return r.json(); })
+    .then(function (j) {
+      toast(j.removed + " recording(s) deleted" + (j.kept_locked ? ", " + j.kept_locked + " locked kept" : "") + ".", "ok");
+      refreshRecordings();
+    })
     .catch(function (err) { toast("Delete failed: " + err.message, "error"); });
 };
 
@@ -1603,7 +1669,6 @@ function renderDetections(list) {
   _lastRecList=list||[];
   var box = document.getElementById("dlist");
   box.innerHTML = "";
-  document.getElementById("detCount").textContent = list.length + " detection(s): ";
   if(recView==='table'){ box.appendChild(buildRecFilterBar(false)); }
   var wrap = document.createElement("div");
   wrap.className = "dtable-wrap";
@@ -1653,8 +1718,8 @@ function renderDetections(list) {
       btnSnap.onclick = function (e) { e.stopPropagation(); showDetail(d, 'snapshots'); };
       var btnVid = document.createElement("button");
       btnVid.className = "btn-sm";
-      btnVid.textContent = d.clip ? "Video" : (d.clip_pending ? "⏳ assemblage…" : "Video");
-      btnVid.title = d.clip ? "" : (d.clip_pending ? "Clip en cours d'assemblage" : "Pas de vidéo pour cet enregistrement");
+      btnVid.textContent = d.clip ? "Video" : (d.clip_pending ? "⏳ assembling…" : "Video");
+      btnVid.title = d.clip ? "" : (d.clip_pending ? "Clip being assembled" : "No video for this recording");
       btnVid.disabled = !d.clip;
       btnVid.onclick = function (e) { e.stopPropagation(); showDetail(d, 'video'); };
       var btnTl = document.createElement("button");
@@ -1677,7 +1742,7 @@ function renderDetections(list) {
       var lockBtn = document.createElement("button");
       lockBtn.className = "btn-sm";
       lockBtn.textContent = d.locked ? "🔒" : "🔓";
-      lockBtn.title = d.locked ? "Verrouillé — exclu du prune (cliquer pour déverrouiller)" : "Verrouiller — exclure du prune";
+      lockBtn.title = d.locked ? "Locked: never deleted automatically (click to unlock)" : "Lock: never delete automatically";
       if(d.locked){ lockBtn.style.background="#2e7d32"; lockBtn.style.color="#fff"; }
       lockBtn.onclick = function(e){
         e.stopPropagation();
@@ -1832,8 +1897,8 @@ function renderDetailTab() {
   btnSnap.onclick = function () { curTab = 'snapshots'; renderDetailTab(); };
   var btnVid = document.createElement("button");
   btnVid.className = curTab === 'video' ? 'tab active' : 'tab';
-  btnVid.textContent = d.clip ? 'Video' : (d.clip_pending ? '⏳ assemblage…' : 'Video');
-  btnVid.title = d.clip ? '' : (d.clip_pending ? "Clip en cours d'assemblage" : "Pas de vidéo pour cet enregistrement");
+  btnVid.textContent = d.clip ? 'Video' : (d.clip_pending ? '⏳ assembling…' : 'Video');
+  btnVid.title = d.clip ? '' : (d.clip_pending ? "Clip being assembled" : "No video for this recording");
   btnVid.disabled = !d.clip;
   btnVid.onclick = function () { curTab = 'video'; renderDetailTab(); };
   var btnTl = document.createElement("button");
@@ -1892,7 +1957,7 @@ function renderDetailTab() {
       var item = document.createElement("div");
       item.className = "snap-item";
       var img = document.createElement("img");
-      _imgFallback(img, "snapshot manquant");
+      _imgFallback(img, "missing snapshot");
       img.src = src;
       img.alt = "snapshot";
       img.loading = "lazy";
@@ -1923,7 +1988,7 @@ function renderDetailTab() {
       snaps.hidden = false; snaps.innerHTML = "";
       var wait = document.createElement("div");
       wait.className = "meta"; wait.style.cssText = "padding:16px;text-align:center";
-      wait.textContent = "⏳ Clip en cours d'assemblage…";
+      wait.textContent = "⏳ Clip being assembled…";
       snaps.appendChild(wait);
     }
   }

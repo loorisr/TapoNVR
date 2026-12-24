@@ -268,7 +268,7 @@ type BuffSeg struct {
 // CameraBuffer holds the rolling ring-buffer state for one camera stream.
 type CameraBuffer struct {
 	camID  string
-	src    string
+	cam    *CameraCfg
 	dir    string
 	segSec int
 	maxSeg int
@@ -310,16 +310,6 @@ func (st *manualRecState) setManualRecError(msg string) {
 	manualRecMtx.Lock()
 	st.errMsg = msg
 	manualRecMtx.Unlock()
-}
-
-// manualRecError returns the latest capture error ("" when healthy).
-func (st *manualRecState) manualRecError() string {
-	if st == nil {
-		return ""
-	}
-	manualRecMtx.Lock()
-	defer manualRecMtx.Unlock()
-	return st.errMsg
 }
 
 var manualRecMtx sync.Mutex
@@ -388,7 +378,7 @@ func buffersStart(app *App) {
 		}
 		var camID = fmt.Sprintf("cam%d", i)
 		var b = cameraBuffer(camID)
-		b.src = recordingsSource(app, cam, camID)
+		b.cam = cam
 		b.dir = base + "/" + camID
 		var seg = app.cfg.Record.PreDetection / 4
 		if seg < 1 {
@@ -455,15 +445,30 @@ func newTsSegmentWriterOpt(path string, sps, pps []byte, appendMode bool) (*tsSe
 	return &tsSegmentWriter{f: f, b: b, w: w, track: track, sps: sps, pps: pps}, nil
 }
 
+// segmentWarnAt limits segmentWriteFailed to one log line a minute: segments
+// follow each other every few seconds.
+var segmentWarnAt atomic.Int64
+
+// segmentWriteFailed reports footage lost to a write error (buffer or data disk
+// full, most often).
+func segmentWriteFailed(err error) {
+	var now, last = time.Now().Unix(), segmentWarnAt.Load()
+	if now-last >= 60 && segmentWarnAt.CompareAndSwap(last, now) {
+		logIt(LWARN, "recording segment not fully written", map[string]string{"error": err.Error(), "hint": "disk full? the pre-event buffer lives in /dev/shm unless record.buffer_dir is set"})
+	}
+}
+
 func (s *tsSegmentWriter) close() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.b != nil {
-		s.b.Flush()
+		if err := s.b.Flush(); err != nil {
+			segmentWriteFailed(err)
+		}
 		s.b = nil
 	}
 	if s.f != nil {
-		s.f.Close()
+		_ = s.f.Close()
 		s.f = nil
 	}
 }
@@ -520,6 +525,8 @@ func (s *tsSegmentWriter) writeH264(au [][]byte, pts int64) error {
 // bufferRecorder continuously writes the live RTSP stream as MPEG-TS segments (Go, no ffmpeg).
 // Audio is dropped (PCMA cannot be muxed cleanly without AAC transcode).
 func bufferRecorder(app *App, b *CameraBuffer) {
+	var viaRelay bool
+	var relayLost time.Time
 	for {
 		b.mu.Lock()
 		b.run++
@@ -531,7 +538,22 @@ func bufferRecorder(app *App, b *CameraBuffer) {
 			time.Sleep(3 * time.Second)
 			continue
 		}
-		u, err := base.ParseURL(b.src)
+		// Asked at every connection: go2rtc may have started or died since. A
+		// restarting go2rtc gets a moment before the camera is asked directly.
+		if getStreamCmd() != nil {
+			viaRelay, relayLost = true, time.Time{}
+		} else if viaRelay {
+			if relayLost.IsZero() {
+				relayLost = time.Now()
+			}
+			if time.Since(relayLost) < bufferRelayGrace {
+				time.Sleep(time.Second)
+				continue
+			}
+			viaRelay = false
+		}
+		var src = recordingsSource(app, b.cam, b.camID)
+		u, err := base.ParseURL(src)
 		if err != nil {
 			logIt(LWARN, "recording start failed", map[string]string{"camera": b.camID, "error": err.Error()})
 			time.Sleep(3 * time.Second)
@@ -639,7 +661,7 @@ func bufferRecorder(app *App, b *CameraBuffer) {
 			if !ok {
 				return
 			}
-			au, err := rtpDec.Decode(pkt)
+			au, _, err := rtpDec.Decode2(pkt)
 			if err != nil {
 				return
 			}
@@ -688,12 +710,55 @@ func bufferRecorder(app *App, b *CameraBuffer) {
 			continue
 		}
 		logIt(LINFO, "recording started", map[string]string{"camera": b.camID, "run": strconv.Itoa(run)})
+		var stopWatch = bufferWatchSource(app, b, src, &c)
 		err = c.Wait()
+		stopWatch()
 		closeSegment()
 		c.Close()
 		logIt(LINFO, "recording stopped", map[string]string{"camera": b.camID, "run": strconv.Itoa(run), "error": fmt.Sprintf("%v", err)})
 		time.Sleep(2 * time.Second)
 	}
+}
+
+// bufferSourceCheck is how often a recorder connected straight to the camera
+// looks for go2rtc. Var so tests can shorten it.
+var bufferSourceCheck = 30 * time.Second
+
+// bufferRelayGrace is how long a recorder waits for go2rtc to come back before
+// connecting straight to the camera. Var so tests can shorten it.
+var bufferRelayGrace = 15 * time.Second
+
+// bufferWatchSource ends the session of a recorder connected straight to the
+// camera once go2rtc runs, so that it reconnects through it: cameras accept few
+// connections. It waits for the clip being assembled, if any, since switching
+// leaves a short gap. The returned function stops the watch.
+func bufferWatchSource(app *App, b *CameraBuffer, src string, c *gortsplib.Client) func() {
+	var ctx, stop = context.WithCancel(context.Background())
+	go func() {
+		var t = time.NewTicker(bufferSourceCheck)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+			}
+			// The other way round, the lost relay ends the session by itself.
+			if getStreamCmd() == nil || recordingsSource(app, b.cam, b.camID) == src {
+				continue
+			}
+			b.mu.Lock()
+			var busy = b.pins > 0
+			b.mu.Unlock()
+			if busy || !probeRelay(b.camID, app.cfg.Stream.RtspPort) {
+				continue
+			}
+			logIt(LINFO, "go2rtc is back: recording through it again", map[string]string{"camera": b.camID})
+			c.Close()
+			return
+		}
+	}()
+	return stop
 }
 
 // bufferWatcher tracks new segments in delivery order and prunes the oldest so
@@ -1096,7 +1161,7 @@ func assembleClip(app *App, b *CameraBuffer, detID string, out string, eventT in
 	// The TS fallback keeps the real .ts extension so the file is served as
 	// video/mp2t instead of unreadable TS bytes in a .mp4.
 	if err := transmuxTsSegmentsToMp4(context.Background(), chosen, out); err != nil {
-		var tsOut = out
+		var tsOut string
 		if i := strings.LastIndex(out, "."); i >= 0 {
 			tsOut = out[:i] + ".ts"
 		} else {
@@ -1186,8 +1251,13 @@ func writePresentationAtomic(pres *pmp4.Presentation, out string) error {
 	if err != nil {
 		return err
 	}
-	if err := pres.Marshal(fout); err != nil {
-		fout.Close()
+	err = pres.Marshal(fout)
+	if err == nil {
+		// On disk before the caller deletes the footage it was made from.
+		err = fout.Sync()
+	}
+	if err != nil {
+		_ = fout.Close()
 		_ = os.Remove(tmp)
 		return err
 	}
@@ -1452,15 +1522,10 @@ func recordClipGo(src string, durSec int, out string) error {
 	if err != nil {
 		return err
 	}
-	_, err = func() (any, error) {
-		var setupErr error
-		setupErr = rtspOpTimeout(10*time.Second, func() error {
-			_, e := c.Setup(desc.BaseURL, medi, 0, 0)
-			return e
-		})
-		return nil, setupErr
-	}()
-	if err != nil {
+	if err := rtspOpTimeout(10*time.Second, func() error {
+		_, e := c.Setup(desc.BaseURL, medi, 0, 0)
+		return e
+	}); err != nil {
 		return err
 	}
 	type capSample struct {
@@ -1474,13 +1539,14 @@ func recordClipGo(src string, durSec int, out string) error {
 	var dtsExt *h264.DTSExtractor
 	var mu sync.Mutex
 	var payloadBytes int64
+	var dropped int
 	var done = make(chan error, 1)
 	c.OnPacketRTP(medi, forma, func(pkt *rtp.Packet) {
 		pts, ok := c.PacketPTS(medi, pkt)
 		if !ok {
 			return
 		}
-		au, err := rtpDec.Decode(pkt)
+		au, _, err := rtpDec.Decode2(pkt)
 		if err != nil {
 			return
 		}
@@ -1490,10 +1556,10 @@ func recordClipGo(src string, durSec int, out string) error {
 		// concurrently.
 		mu.Lock()
 		for _, nalu := range au {
-			typ := h264.NALUType(nalu[0] & 0x1F)
-			if typ == h264.NALUTypeSPS {
+			switch h264.NALUType(nalu[0] & 0x1F) {
+			case h264.NALUTypeSPS:
 				sps = append([]byte(nil), nalu...)
-			} else if typ == h264.NALUTypePPS {
+			case h264.NALUTypePPS:
 				pps = append([]byte(nil), nalu...)
 			}
 		}
@@ -1525,13 +1591,19 @@ func recordClipGo(src string, durSec int, out string) error {
 			dtsExt = &h264.DTSExtractor{}
 			dtsExt.Initialize()
 		}
-		dts, _ := dtsExt.Extract(au, pts)
-		isIDR := false
-		for _, nalu := range au {
-			if h264.NALUType(nalu[0]&0x1F) == h264.NALUTypeIDR {
-				isIDR = true
-				break
-			}
+		isIDR := h264.IsRandomAccess(au)
+		var full = au
+		if isIDR && sps != nil && pps != nil {
+			// The extractor needs them; some cameras only send them in the SDP.
+			full = append([][]byte{sps, pps}, au...)
+		}
+		dts, derr := dtsExt.Extract(full, pts)
+		if derr != nil {
+			// Damaged by packet loss: a made-up timestamp would break the
+			// timing of the whole clip, a missing frame does not.
+			dropped++
+			mu.Unlock()
+			return
 		}
 		// Bound retained samples: a runaway window truncates instead of
 		// OOMing. A running counter avoids re-walking every retained sample
@@ -1569,6 +1641,9 @@ func recordClipGo(src string, durSec int, out string) error {
 	}
 	mu.Lock()
 	defer mu.Unlock()
+	if dropped > 0 {
+		logIt(LWARN, "event capture: unreadable frames skipped", map[string]string{"frames": strconv.Itoa(dropped), "kept": strconv.Itoa(len(samples))})
+	}
 	if len(samples) == 0 {
 		return fmt.Errorf("no samples captured")
 	}
@@ -1950,7 +2025,7 @@ func grabSnapshotViaGortsplibHi264(rtspURL, camID, dest string, timeout time.Dur
 			return
 		default:
 		}
-		au, err := rtpDec.Decode(pkt)
+		au, _, err := rtpDec.Decode2(pkt)
 		if err != nil {
 			return
 		}

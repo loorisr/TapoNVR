@@ -121,7 +121,7 @@ func run(args []string) int {
 		})
 		return 1
 	}
-	logIt(LINFO, "config loaded", map[string]string{"path": path, "cameras": strconv.Itoa(len(cfg.Cameras)), "port": strconv.Itoa(cfg.Server.Port)})
+	logIt(LINFO, "config loaded", map[string]string{"version": version, "path": path, "cameras": strconv.Itoa(len(cfg.Cameras)), "port": strconv.Itoa(cfg.Server.Port)})
 	// Available to the runtime-toggle persistence helpers from here on.
 	appDB = store
 	for i := range cfg.Cameras {
@@ -148,20 +148,9 @@ func run(args []string) int {
 	initToggle("s3", cfg.Storage.Enabled, setS3UploadEnabled)
 	initToggle("snapshots", cfg.Record.Snapshots.Enabled, setSnapshotsEnabled)
 	initToggle("pushover", cfg.Alerts.Pushover.Enabled, setPushoverEnabled)
-	// Vision/LLM cannot be enabled beyond their configured master switch.
-	// A master switch off in YAML forces the runtime switch off, whatever was
-	// persisted.
 	initVision(&cfg.Vision, false)
-	if cfg.Vision.Enabled {
-		initToggle("vision", true, setVisionEnabled)
-	} else {
-		setVisionEnabled(false)
-	}
-	if cfg.LLM.Enabled {
-		initToggle("llm", true, setLLMEnabled)
-	} else {
-		setLLMEnabled(false)
-	}
+	initMasterToggle("vision", cfg.Vision.Enabled, setVisionEnabled)
+	initMasterToggle("llm", cfg.LLM.Enabled, setLLMEnabled)
 	if pw := cfg.Server.Auth.Password; pw == "" || pw == "changeme" || pw == "CHANGEME" || pw == "admin" || len(pw) < 8 {
 		logIt(LWARN, "insecure auth: set server.auth.password", map[string]string{"hint": "use a strong password (>=8 chars, not admin/changeme) before production"})
 	}

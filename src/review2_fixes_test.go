@@ -6,10 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -378,5 +381,387 @@ func TestPullPointExpiredSubscriptionIsReplaced(t *testing.T) {
 	worked, err = onvifPullLoop(app, cam, "cam91", &pullSub{uri: sub.uri}, 200*time.Millisecond)
 	if took := time.Since(t0); !errors.Is(err, errPullFault) || worked || took < 200*time.Millisecond || took > 5*time.Second {
 		t.Fatalf("worked=%v err=%v after %s", worked, err, took)
+	}
+}
+
+// onvifEventActive returns the first state of a body, for single-message tests.
+func onvifEventActive(raw []byte) (string, bool) {
+	for _, n := range onvifNotifications(raw) {
+		return n.dtype, n.active
+	}
+	return "", false
+}
+
+// ---------------- C5: grouped ONVIF messages ------------------------------
+
+func onvifMessages(msgs ...string) []byte {
+	var b strings.Builder
+	b.WriteString(`<s:Envelope><s:Body><tev:PullMessagesResponse>`)
+	for _, m := range msgs {
+		topic, item, _ := strings.Cut(m, " ")
+		name, value, _ := strings.Cut(item, "=")
+		b.WriteString(`<wsnt:NotificationMessage><wsnt:Topic>` + topic + `</wsnt:Topic><wsnt:Message><tt:Message><tt:Data><tt:SimpleItem Name="` + name + `" Value="` + value + `"/></tt:Data></tt:Message></wsnt:Message></wsnt:NotificationMessage>`)
+	}
+	b.WriteString(`</tev:PullMessagesResponse></s:Body></s:Envelope>`)
+	return []byte(b.String())
+}
+
+func TestOnvifGroupedMessages(t *testing.T) {
+	const person, motion = "tns1:RuleEngine/PeopleDetector/People IsPeople", "tns1:RuleEngine/CellMotionDetector/Motion IsMotion"
+	for i, c := range []struct {
+		name    string
+		msgs    []string
+		started []string
+		active  bool
+	}{
+		{"person starts, motion ends", []string{person + "=true", motion + "=false"}, []string{"person"}, true},
+		{"motion starts and ends", []string{motion + "=true", motion + "=false"}, []string{"motion"}, false},
+		{"both start", []string{motion + "=true", person + "=true", motion + "=true"}, []string{"motion", "person"}, true},
+		{"unrelated", []string{motion + "=true", "tns1:Device/Trigger/Relay LogicalState=false"}, []string{"motion"}, true},
+		{"empty", nil, nil, false},
+	} {
+		var cam = fmt.Sprintf("grouped%d", i)
+		if got := onvifApplyNotifications(cam, onvifMessages(c.msgs...)); !slices.Equal(got, c.started) || camIsActive(cam) != c.active {
+			t.Errorf("%s: started %v active %v, want %v %v", c.name, got, camIsActive(cam), c.started, c.active)
+		}
+	}
+	// An empty response (no event for a while) does not end what is going on.
+	onvifApplyNotifications("groupedA", onvifMessages(motion+"=true"))
+	onvifApplyNotifications("groupedA", onvifMessages())
+	if !camIsActive("groupedA") {
+		t.Error("an empty response ended the detection")
+	}
+	// A firmware that never sends the end of a person event: the end of the
+	// motion ends it, or the camera would stay active for good.
+	var now = time.Now()
+	onvifTrackActive("groupedB", onvifNotif{"person", true}, now)
+	onvifTrackActive("groupedB", onvifNotif{"motion", true}, now)
+	onvifTrackActive("groupedB", onvifNotif{"motion", false}, now.Add(onvifActiveGrace+time.Second))
+	if camIsActive("groupedB") {
+		t.Error("camera stuck active")
+	}
+}
+
+// ---------------- C6: vision/llm master switch ----------------------------
+
+func TestMasterToggleSurvivesYAMLOff(t *testing.T) {
+	var app, _ = testStore(t)
+	setVar(t, &appDB, app.db)
+	var on bool
+	var set = func(b bool) { on = b; persistToggle("probe", b) }
+	var boot = func(enabled bool) bool { on = false; initMasterToggle("probe", enabled, set); return on }
+	if !boot(true) || boot(false) || !boot(true) {
+		t.Fatal("feature still off after enabling it again in config.yaml")
+	}
+	set(false) // the user's own choice does stay
+	if boot(true) {
+		t.Fatal("user's OFF lost")
+	}
+}
+
+// ---------------- C8: shutdown with open tabs -----------------------------
+
+func TestShutdownDoesNotWaitForOpenTabs(t *testing.T) {
+	var app, _ = testStore(t)
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	app.cfg.Server.Host, app.cfg.Server.Port = "127.0.0.1", l.Addr().(*net.TCPAddr).Port
+	app.cfg.Server.Auth.Disabled, app.cfg.Server.Auth.Password = true, ""
+	_ = l.Close()
+	// Live view: a fake go2rtc whose stream never ends.
+	var streaming = make(chan struct{})
+	var relay = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(200)
+		w.(http.Flusher).Flush()
+		close(streaming)
+		<-r.Context().Done()
+	}))
+	defer relay.Close()
+	app.cfg.Stream.Port = relay.Listener.Addr().(*net.TCPAddr).Port
+	app.cfg.Cameras = []CameraCfg{{Name: "front", Enabled: true}}
+	setVar(t, &streamProxy, nil)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var done = make(chan error, 1)
+	go func() { done <- serve(app, ctx) }()
+	var base = "http://127.0.0.1:" + strconv.Itoa(app.cfg.Server.Port)
+	for _, path := range []string{"/api/events", "/stream/stream.mp4?src=cam0"} {
+		var resp *http.Response
+		for range 50 {
+			if resp, err = http.Get(base + path); err == nil {
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		if err != nil || resp.StatusCode != 200 {
+			t.Fatalf("%s: %v %v", path, resp, err)
+		}
+		defer resp.Body.Close()
+	}
+	<-streaming
+	var t0 = time.Now()
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(t0); took > 2*time.Second {
+		t.Fatalf("shutdown took %s with two open streams", took)
+	}
+}
+
+// ---------------- C9: password attempts -----------------------------------
+
+func TestAuthLimitBlocksTheRightPassword(t *testing.T) {
+	var app, _ = testStore(t)
+	app.cfg.Server.Auth.Username, app.cfg.Server.Auth.Password = "admin", "right"
+	setVar(t, &authFailMap, map[string]authFailEntry{})
+	var try = func(ip, pass string) int {
+		var r = httptest.NewRequest("GET", "/api/status", nil)
+		r.RemoteAddr = ip + ":1"
+		if pass != "" {
+			r.SetBasicAuth("admin", pass)
+		}
+		var w = httptest.NewRecorder()
+		if authOK(app, w, r) {
+			return 200
+		}
+		return w.Code
+	}
+	// A tab left open with an old password repeats the same mistake.
+	for range 50 {
+		if c := try("10.0.0.1", "old"); c != 401 {
+			t.Fatalf("repeated old password: %d", c)
+		}
+	}
+	if c := try("10.0.0.1", "right"); c != 200 {
+		t.Fatalf("user locked out by an old tab: %d", c)
+	}
+	for i := range authMaxFailures {
+		if c := try("10.0.0.2", fmt.Sprint("guess", i)); c != 401 {
+			t.Fatalf("guess %d: %d", i, c)
+		}
+	}
+	if c := try("10.0.0.2", "right"); c != 429 {
+		t.Fatalf("right password during a password search: %d, want 429", c)
+	}
+	if c := try("10.0.0.2", ""); c != 401 { // healthcheck, first page load
+		t.Fatalf("no credentials: %d, want 401", c)
+	}
+	if c := try("10.0.0.1", "right"); c != 200 {
+		t.Fatalf("other address blocked too: %d", c)
+	}
+	var e = authFailMap["10.0.0.2"]
+	e.since = e.since.Add(-61 * time.Second)
+	authFailMap["10.0.0.2"] = e
+	if c := try("10.0.0.2", "right"); c != 200 {
+		t.Fatalf("still blocked after a minute: %d", c)
+	}
+}
+
+// ---------------- C10: alert when YOLO is down ----------------------------
+
+func TestPushDoesNotWaitForDeadVision(t *testing.T) {
+	var app, _ = testStore(t)
+	app.cfg.Vision.Enabled, app.cfg.Vision.URL, app.cfg.Vision.TimeoutS = true, "http://127.0.0.1:1", 10
+	initVision(&app.cfg.Vision, true)
+	t.Cleanup(func() { initVision(&app.cfg.Vision, false); visionNoteSuccess() })
+	var cands []snapCandidate
+	for i := range 3 {
+		var p = filepath.Join(t.TempDir(), "s.jpg")
+		if err := os.WriteFile(p, snapshotJpg(), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cands = append(cands, snapCandidate{index: i, path: p})
+	}
+	var t0 = time.Now()
+	var got = visionResultsForPush(app, &Detection{id: "x"}, cands)
+	if took := time.Since(t0); len(got) != 0 || took > 2*time.Second {
+		t.Fatalf("%d results after %s", len(got), took)
+	}
+}
+
+// ---------------- locked recordings, single recording ---------------------
+
+func TestDeleteAllKeepsLockedRecordings(t *testing.T) {
+	var app, _ = testStore(t)
+	app.cfg.Server.Auth.Disabled, app.cfg.Server.Auth.Password = true, ""
+	var clip = map[string]string{}
+	for _, id := range []string{"free1", "kept", "free2"} {
+		clip[id] = filepath.Join(app.cfg.Server.DataDir, "detections", id+".mp4")
+		_ = os.MkdirAll(filepath.Dir(clip[id]), 0o750)
+		if err := os.WriteFile(clip[id], []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := dbInsertDetection(app.db, &Detection{id: id, cameraID: "cam0", detType: "motion", startedAt: 1, endedAt: 2, clipPath: clip[id]}); err != nil {
+			t.Fatal(err)
+		}
+		if err := dbAddVisionOverride(app.db, id, 1, "car"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := dbSetLocked(app.db, "kept", true); err != nil {
+		t.Fatal(err)
+	}
+	var do = func(method, path string) *httptest.ResponseRecorder {
+		var w = httptest.NewRecorder()
+		handle(app, w, httptest.NewRequest(method, path, nil))
+		return w
+	}
+	if w := do("DELETE", "/api/detections"); w.Code != 200 || !strings.Contains(w.Body.String(), `"removed":2,"kept_locked":1`) {
+		t.Fatalf("%d %s", w.Code, w.Body)
+	}
+	for id, p := range clip {
+		if _, err := os.Stat(p); (err == nil) != (id == "kept") {
+			t.Errorf("clip of %s: %v", id, err)
+		}
+	}
+	if n := dbCount(app.db, "SELECT COUNT(*) FROM vision_overrides"); n != 1 {
+		t.Errorf("%d vision overrides left, want the locked one's", n)
+	}
+	if w := do("GET", "/api/detections/kept"); w.Code != 200 || !strings.Contains(w.Body.String(), `"id":"kept"`) {
+		t.Errorf("single recording: %d %s", w.Code, w.Body)
+	}
+	if w := do("GET", "/api/detections/free1"); w.Code != 404 {
+		t.Errorf("deleted recording: %d", w.Code)
+	}
+}
+
+// ---------------- S3 uploads ----------------------------------------------
+
+func s3TestApp(t *testing.T, h http.HandlerFunc) *App {
+	var app, _ = testStore(t)
+	var srv = httptest.NewUnstartedServer(h)
+	// Small, or the kernel takes a whole clip at once and the test server's pace
+	// does not show.
+	srv.Config.ConnState = func(c net.Conn, s http.ConnState) {
+		if s == http.StateNew {
+			_ = c.(*net.TCPConn).SetReadBuffer(64 << 10)
+		}
+	}
+	srv.Start()
+	t.Cleanup(srv.CloseClientConnections)
+	app.cfg.Storage.S3 = S3Cfg{Endpoint: srv.URL, Bucket: "clips", Region: "us-east-1", AccessKey: "k", SecretKey: "s"}
+	setVar(t, &s3On, true)
+	return app
+}
+
+// An upload may last as long as it moves; one that hangs is given up.
+func TestS3UploadStall(t *testing.T) {
+	setVar(t, &s3StallTimeout, 2*time.Second)
+	var f = filepath.Join(t.TempDir(), "clip.mp4")
+	if err := os.WriteFile(f, make([]byte, 15<<20), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var app = s3TestApp(t, func(w http.ResponseWriter, r *http.Request) {
+		var buf = make([]byte, 1<<20)
+		for { // 3 s in all, never long without reading
+			if _, err := io.ReadFull(r.Body, buf); err != nil {
+				break
+			}
+			time.Sleep(200 * time.Millisecond)
+		}
+		w.Header().Set("ETag", `"x"`)
+	})
+	var t0 = time.Now()
+	if err := s3PutFile(app, "detections/clip.mp4", f, "video/mp4"); err != nil {
+		t.Fatalf("slow upload failed after %s: %v", time.Since(t0), err)
+	}
+	if took := time.Since(t0); took < s3StallTimeout {
+		t.Fatalf("upload took %s: too fast to prove anything", took)
+	}
+	app = s3TestApp(t, func(w http.ResponseWriter, r *http.Request) { <-r.Context().Done() })
+	t0 = time.Now()
+	if err := s3PutFile(app, "detections/clip.mp4", f, "video/mp4"); !errors.Is(err, errS3Stalled) {
+		t.Fatalf("hung upload: %v", err)
+	}
+	if took := time.Since(t0); took > 5*time.Second {
+		t.Fatalf("hung upload given up after %s", took)
+	}
+}
+
+// The request that saves a recording does not wait for its upload, and the
+// objects of a recording deleted during its upload do not stay in the bucket.
+func TestS3UploadInBackground(t *testing.T) {
+	var release = make(chan struct{})
+	var deleted = make(chan string, 4)
+	var app = s3TestApp(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case "PUT":
+			_, _ = io.Copy(io.Discard, r.Body)
+			<-release
+			w.Header().Set("ETag", `"x"`)
+		case "DELETE":
+			deleted <- r.URL.Path
+			w.WriteHeader(204)
+		}
+	})
+	var clip = filepath.Join(app.cfg.Server.DataDir, "manual", "cam0", "a.mp4")
+	_ = os.MkdirAll(filepath.Dir(clip), 0o750)
+	if err := os.WriteFile(clip, []byte("clip"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var d = Detection{id: "up", cameraID: "cam0", detType: "manual-video", clipPath: clip, s3Expected: 1}
+	if err := dbInsertDetection(app.db, &d); err != nil {
+		t.Fatal(err)
+	}
+	var t0 = time.Now()
+	s3UploadNew(app, d)
+	if took := time.Since(t0); took > 200*time.Millisecond {
+		t.Fatalf("caller held for %s", took)
+	}
+	for range 100 {
+		if s3IsUploading("up") {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !s3IsUploading("up") {
+		t.Fatal("upload not started")
+	}
+	if err := dbDeleteDetectionRows(app.db, "up"); err != nil {
+		t.Fatal(err)
+	}
+	close(release)
+	select {
+	case p := <-deleted:
+		if p != "/clips/manual/cam0/a.mp4" {
+			t.Fatalf("deleted %s", p)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("uploaded object left behind")
+	}
+}
+
+// ---------------- live view from a foreign page ---------------------------
+
+func TestCrossSiteWebSocketRefused(t *testing.T) {
+	for _, c := range []struct {
+		host, origin, site, upgrade string
+		ok                          bool
+	}{
+		{"nvr.lan:8971", "http://nvr.lan:8971", "", "websocket", true},
+		{"nvr.lan", "http://nvr.lan:8080", "", "websocket", true},                   // proxy that drops the port
+		{"127.0.0.1:8971", "https://nvr.example", "same-origin", "websocket", true}, // proxy that changes Host
+		{"nvr.lan:8971", "", "", "websocket", true},                                 // not a browser
+		{"nvr.lan:8971", "http://evil.example", "", "websocket", false},
+		{"nvr.lan", "http://evil.example", "", "websocket", false},
+		{"nvr.lan:8971", "https://evil.example", "cross-site", "websocket", false},
+		{"nvr.lan:8971", "http://evil.example", "", "", true}, // plain GET: unreadable by that page
+	} {
+		var r = httptest.NewRequest("GET", "/stream/ws?src=cam0", nil)
+		r.Host = c.host
+		for k, v := range map[string]string{"Origin": c.origin, "Sec-Fetch-Site": c.site, "Upgrade": c.upgrade} {
+			if v != "" {
+				r.Header.Set(k, v)
+			}
+		}
+		setVar(t, &streamProxy, nil) // 502 once the request is let through
+		var w = httptest.NewRecorder()
+		if handleStream(w, r); (w.Code != 403) != c.ok {
+			t.Errorf("%+v: got %d", c, w.Code)
+		}
 	}
 }
