@@ -4,16 +4,16 @@
 
 ## 1. Synthèse
 
-Le projet est en bon état : la compilation, `go vet ./src` et `go test -race ./src` passent. Cette revue relève **10 problèmes nouveaux** et quelques améliorations légères. **Aucun n'est corrigé à ce jour.**
+Le projet est en bon état : la compilation, `go vet ./src` et `go test -race ./src` passent. Cette revue relève **10 problèmes nouveaux** et quelques améliorations légères. **C1 à C4 sont corrigés depuis le 24/12/2026** (tests dans `src/review2_fixes_test.go`) ; C5 à C10 restent à faire.
 
 « Reproduit » signifie qu'un test, écrit hors du dépôt, a montré le problème. Aucun essai n'a été fait avec une vraie caméra.
 
 | # | Sujet | Gravité | Vérification | État |
 |---|---|---|---|---|
-| C1 | Les longs enregistrements manuels perdent leur fin | Haute | Reproduit | ⬜ |
-| C2 | La purge ne suit pas au-delà de 500 détections par jour | Haute | Reproduit | ⬜ |
-| C3 | L'envoi vers MinIO échoue avec la configuration par défaut | Haute (MinIO) | Lecture du code de MinIO | ⬜ |
-| C4 | La détection par PullPoint s'arrête sans prévenir | Haute (PullPoint) | Reproduit en partie | ⬜ |
+| C1 | Les longs enregistrements manuels perdent leur fin | Haute | Reproduit | ✅ |
+| C2 | La purge ne suit pas au-delà de 500 détections par jour | Haute | Reproduit | ✅ |
+| C3 | L'envoi vers MinIO échoue avec la configuration par défaut | Haute (MinIO) | Lecture du code de MinIO, puis essai réel | ✅ |
+| C4 | La détection par PullPoint s'arrête sans prévenir | Haute (PullPoint) | Reproduit en partie | ✅ |
 | C5 | Les messages ONVIF groupés sont mélangés | Moyenne | Reproduit | ⬜ |
 | C6 | YOLO et LLM restent éteints après réactivation | Moyenne | Reproduit (YOLO) | ⬜ |
 | C7 | Le PTZ ne marche pas en appui long sur mobile | Moyenne | Reproduit | ⬜ |
@@ -136,7 +136,7 @@ Le projet est en bon état : la compilation, `go vet ./src` et `go test -race ./
 
 ## 5. Ordre conseillé
 
-1. C1 et C2 : perte de données et disque qui se remplit.
-2. C3 et C4 : pannes silencieuses, selon l'installation.
+1. ✅ C1 et C2 : perte de données et disque qui se remplit.
+2. ✅ C3 et C4 : pannes silencieuses, selon l'installation.
 3. C10, C8, C6, C7, C5 : corrections courtes et localisées.
 4. C9 : après avoir choisi le comportement voulu.

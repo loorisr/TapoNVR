@@ -577,9 +577,14 @@ data/
   db.sqlite
 ```
 
-S3 keys mirror the local layout under `storage.s3.prefix`; every upload uses
-`storage.s3.storage_class` (default `ONEZONE_IA`). All snapshots (primary +
+S3 keys mirror the local layout under `storage.s3.prefix`. All snapshots (primary +
 extras) and the clip for a detection are uploaded.
+
+`storage.s3.storage_class` sets the storage class of every upload. It is empty by
+default, which means the server's own default (`STANDARD` on AWS). On AWS,
+`ONEZONE_IA` or `STANDARD_IA` cost less to store; MinIO accepts only `STANDARD` and
+`REDUCED_REDUNDANCY`. **Changed default:** it used to be `ONEZONE_IA`, which MinIO
+refuses. AWS users who relied on it must now set `storage_class: ONEZONE_IA`.
 
 ## Backup and restore
 

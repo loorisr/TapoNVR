@@ -133,8 +133,10 @@ storage:
     access_key: minioadmin
     secret_key: minioadmin
     prefix: recordings
-    # Storage class applied to every upload (default ONEZONE_IA).
-    storage_class: ONEZONE_IA
+    # Storage class applied to every upload ("" = the server's default, STANDARD
+    # on AWS). AWS only: ONEZONE_IA or STANDARD_IA cost less to store. MinIO
+    # refuses them.
+    storage_class: ""
 
 alerts:
   pushover:

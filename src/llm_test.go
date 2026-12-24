@@ -3,6 +3,7 @@ package main
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"image/jpeg"
@@ -64,7 +65,7 @@ func writeTestClip(t *testing.T, dir string, lumas []uint8) (mp4Path, tsPath str
 	}
 	w.close()
 	mp4Path = filepath.Join(dir, "clip.mp4")
-	if err := transmuxTsSegmentsToMp4([]string{tsPath}, mp4Path); err != nil {
+	if err := transmuxTsSegmentsToMp4(context.Background(), []string{tsPath}, mp4Path); err != nil {
 		t.Fatal(err)
 	}
 	return mp4Path, tsPath

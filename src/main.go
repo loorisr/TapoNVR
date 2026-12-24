@@ -188,13 +188,12 @@ func run(args []string) int {
 			logIt(LWARN, "s3 endpoint uses plain HTTP with secrets; use https or loopback", nil)
 		}
 	}
-	// Boot retention must not delay the API: on a big/S3 archive the pass
-	// takes minutes (Docker HEALTHCHECK would then crash-loop the container).
-	// The daily loop still runs in the foreground on schedule.
 	// Unfinished .mp4.ts files from an unclean shutdown have no DB row and
 	// would never be listed or pruned: remove them before recording starts.
 	cleanupManualTemps(&app)
-	go pruneOnce(&app)
+	// Retention (boot pass included) runs in the background: on a big/S3
+	// archive a pass takes minutes, and delaying the API would crash-loop the
+	// container through the Docker HEALTHCHECK.
 	startPruneLoop(&app)
 	startStream(&app)
 	buffersStart(&app)

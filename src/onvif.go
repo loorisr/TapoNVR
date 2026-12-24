@@ -11,6 +11,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -39,12 +40,14 @@ const (
 // regexp.MustCompile on every call. onvifCapXAddr stays dynamic (the section
 // name is interpolated) and is cached per section in onvifCapReCache.
 var (
-	onvifCapXAddrFmt    = `<(?:[^:>]+:)?%s\b[^>]*>\s*<(?:[^:>]+:)?XAddr[^>]*>\s*([^<]+?)\s*</(?:[^:>]+:)?XAddr>`
-	onvifProfileTokenRe = regexp.MustCompile(`<(?:[^:>]+:)?Profiles\b[^>]*\btoken="([^"]+)"`)
-	onvifSnapshotURIRe  = regexp.MustCompile(`<(?:[^:>]+:)?Uri[^>]*>\s*([^<]+?)\s*</(?:[^:>]+:)?Uri>`)
-	onvifWSAddrRe       = regexp.MustCompile(`<(?:[^>]*:)?Address[^>]*>\s*([^<]+?)\s*</(?:[^>]*:)?Address>`)
-	onvifDigestKVRe     = regexp.MustCompile(`(\w+)\s*=\s*(?:"([^"]*)"|([^,\s]+))`)
-	onvifCapReCache     sync.Map // string -> *regexp.Regexp
+	onvifCapXAddrFmt       = `<(?:[^:>]+:)?%s\b[^>]*>\s*<(?:[^:>]+:)?XAddr[^>]*>\s*([^<]+?)\s*</(?:[^:>]+:)?XAddr>`
+	onvifProfileTokenRe    = regexp.MustCompile(`<(?:[^:>]+:)?Profiles\b[^>]*\btoken="([^"]+)"`)
+	onvifSnapshotURIRe     = regexp.MustCompile(`<(?:[^:>]+:)?Uri[^>]*>\s*([^<]+?)\s*</(?:[^:>]+:)?Uri>`)
+	onvifWSAddrRe          = regexp.MustCompile(`<(?:[^>]*:)?Address[^>]*>\s*([^<]+?)\s*</(?:[^>]*:)?Address>`)
+	onvifCurrentTimeRe     = regexp.MustCompile(`<(?:[^:>]+:)?CurrentTime\b[^>]*>([^<]+)<`)
+	onvifTerminationTimeRe = regexp.MustCompile(`<(?:[^:>]+:)?TerminationTime\b[^>]*>([^<]+)<`)
+	onvifDigestKVRe        = regexp.MustCompile(`(\w+)\s*=\s*(?:"([^"]*)"|([^,\s]+))`)
+	onvifCapReCache        sync.Map // string -> *regexp.Regexp
 )
 
 // onvifCapXAddrRe returns the cached XAddr extractor for one capability
@@ -613,12 +616,11 @@ func onvifSoap(addr, action, body, user, pass string) ([]byte, error) {
 // onvifEventSubscribe creates a PullPoint subscription as a fallback when the
 // webhook is unsupported. The Events endpoint comes from GetCapabilities; some
 // Tapo firmwares only accept the subscription when InitialTerminationTime is
-// either present or absent, so we try both. Returns the subscription (pull-point)
-// URI.
-func onvifEventSubscribe(cam *CameraCfg) (string, error) {
+// either present or absent, so we try both.
+func onvifEventSubscribe(cam *CameraCfg) (*pullSub, error) {
 	dev := onvifGet(cam)
 	if e := dev.cachedErr(); e != nil {
-		return "", e
+		return nil, e
 	}
 	var ev = dev.eventsEndpoint()
 	if ev == "" {
@@ -639,24 +641,91 @@ func onvifEventSubscribe(cam *CameraCfg) (string, error) {
 			continue
 		}
 		if u := onvifWSAddr(raw); u != "" {
-			return u, nil
+			var sub = &pullSub{uri: u}
+			sub.sawTimes(raw, time.Now())
+			return sub, nil
 		}
 		lastErr = fmt.Errorf("no subscription address: %s", strings.TrimSpace(string(raw)))
 	}
-	return "", fmt.Errorf("onvif events endpoint=%s: %v", ev, lastErr)
+	return nil, fmt.Errorf("onvif events endpoint=%s: %v", ev, lastErr)
 }
 
+// pullSub is a PullPoint subscription. It ends at a time set by the camera
+// (often a minute or ten after its creation) unless it is renewed.
+type pullSub struct {
+	uri     string
+	expires time.Time // by our clock; zero when the camera did not say
+	renewAt time.Time // halfway to expires; zero = do not renew
+}
+
+const pullSubLifetime = time.Hour // asked for at each renewal
+
+// sawTimes reads the subscription's end from a camera response. The camera
+// gives its own current time too, so its clock does not have to be right.
+func (s *pullSub) sawTimes(raw []byte, now time.Time) {
+	cur, okC := onvifTime(onvifCurrentTimeRe, raw)
+	end, okE := onvifTime(onvifTerminationTimeRe, raw)
+	var left = end.Sub(cur)
+	if !okC || !okE || left <= 0 {
+		return
+	}
+	// Unchanged (give or take the network delay): keep the planned renewal.
+	if exp := now.Add(left); exp.Sub(s.expires).Abs() > 2*time.Second {
+		s.expires, s.renewAt = exp, now.Add(left/2)
+	}
+}
+
+// renew extends the subscription.
+func (s *pullSub) renew(cam *CameraCfg) error {
+	var body = "<wsnt:Renew xmlns:wsnt=\"http://docs.oasis-open.org/wsn/b-2\">" +
+		fmt.Sprintf("<wsnt:TerminationTime>PT%dS</wsnt:TerminationTime></wsnt:Renew>", int(pullSubLifetime.Seconds()))
+	raw, err := onvifSoap(s.uri, "http://docs.oasis-open.org/wsn/bw-2/SubscriptionManager/RenewRequest", body, cam.Onvif.Username, cam.Onvif.Password)
+	if err != nil {
+		return err
+	}
+	var now = time.Now()
+	s.expires, s.renewAt = now.Add(pullSubLifetime), now.Add(pullSubLifetime/2)
+	s.sawTimes(raw, now) // the camera may grant less
+	return nil
+}
+
+// unsubscribe frees the subscription on the camera (best effort): cameras
+// accept only a few at a time.
+func (s *pullSub) unsubscribe(cam *CameraCfg) {
+	var body = "<wsnt:Unsubscribe xmlns:wsnt=\"http://docs.oasis-open.org/wsn/b-2\"/>"
+	_, _ = onvifSoap(s.uri, "http://docs.oasis-open.org/wsn/bw-2/SubscriptionManager/UnsubscribeRequest", body, cam.Onvif.Username, cam.Onvif.Password)
+}
+
+// onvifTime returns the first xs:dateTime matched by re. Without a time zone it
+// is read as UTC: only differences between two times of one response matter.
+func onvifTime(re *regexp.Regexp, raw []byte) (time.Time, bool) {
+	var m = re.FindSubmatch(raw)
+	if m == nil {
+		return time.Time{}, false
+	}
+	var v = strings.TrimSpace(string(m[1]))
+	for _, layout := range []string{time.RFC3339, "2006-01-02T15:04:05"} {
+		if t, err := time.Parse(layout, v); err == nil {
+			return t, true
+		}
+	}
+	return time.Time{}, false
+}
+
+// errPullFault marks a SOAP fault answered to PullMessages: either the pull
+// window had no events (some cameras) or the subscription is gone.
+var errPullFault = errors.New("pullpoint fault")
+
 // onvifPullOnce polls the subscription URI for one batch of messages and
-// returns the raw notification XML ("" when there is nothing of interest).
+// returns the raw notification XML.
 func onvifPullOnce(uri string, cam *CameraCfg) ([]byte, error) {
 	var user, pass = cam.Onvif.Username, cam.Onvif.Password
 	var body = "<tev:PullMessages xmlns:tev=\"http://www.onvif.org/ver10/events/wsdl\">" +
 		"<tev:Timeout>PT3S</tev:Timeout><tev:MessageLimit>32</tev:MessageLimit></tev:PullMessages>"
 	raw, err := onvifSoap(uri, "http://www.onvif.org/ver10/events/wsdl/PullMessages", body, user, pass)
 	if err != nil {
-		// A camera may return a fault when the pull window simply had no events.
 		if strings.Contains(strings.ToLower(err.Error()), "fault") {
-			return nil, nil
+			return nil, fmt.Errorf("%w: %s", errPullFault, truncateForLog(err.Error(), 300))
 		}
 		return nil, err
 	}
@@ -920,6 +989,73 @@ func camIsActive(camID string) bool {
 var onvifSubscribeRetry = 15 * time.Second
 var onvifSubscribeRetryMax = 5 * time.Minute
 
+// onvifPullFaultGrace is how long PullMessages may answer nothing but faults
+// before the subscription is replaced; it doubles up to onvifSubscribeRetryMax
+// while new subscriptions do no better, to spare cameras that fault whenever
+// there are no events. Var so tests can shorten it.
+var onvifPullFaultGrace = 30 * time.Second
+
+// onvifPullPause is the pause after a fault. Var so tests can shorten it.
+var onvifPullPause = 2 * time.Second
+
+// onvifPullLoop polls a PullPoint subscription, renewing it, until it has to be
+// replaced. worked reports whether it answered at least once.
+func onvifPullLoop(app *App, cam *CameraCfg, camID string, sub *pullSub, grace time.Duration) (worked bool, err error) {
+	var faultSince time.Time
+	for {
+		if !sub.renewAt.IsZero() && time.Now().After(sub.renewAt) {
+			sub.renewAt = time.Time{}
+			if rerr := sub.renew(cam); rerr != nil {
+				// Not all cameras support it: replaced at the first fault past its end.
+				logIt(LDEBUG, "onvif pullpoint renewal failed", map[string]string{"camera": cam.Name, "error": truncateForLog(rerr.Error(), 300)})
+			}
+		}
+		raw, perr := onvifPullOnce(sub.uri, cam)
+		var now = time.Now()
+		if errors.Is(perr, errPullFault) {
+			if faultSince.IsZero() {
+				faultSince = now
+			}
+			if now.Sub(faultSince) >= grace || (!sub.expires.IsZero() && now.After(sub.expires)) {
+				return worked, perr
+			}
+			time.Sleep(onvifPullPause)
+			continue
+		}
+		if perr != nil {
+			return worked, perr
+		}
+		faultSince = time.Time{}
+		worked = true
+		sub.sawTimes(raw, now)
+		onvifPullEvent(app, cam, camID, raw)
+	}
+}
+
+// onvifPullEvent handles the notifications of one PullMessages response.
+func onvifPullEvent(app *App, cam *CameraCfg, camID string, raw []byte) {
+	var dtype, active = onvifEventActive(raw)
+	if dtype != "" {
+		setCamActive(camID, active)
+	} else if !active {
+		// no recognized topic but explicit false -> clear active
+		setCamActive(camID, false)
+	}
+	if !active || dtype == "" {
+		return
+	}
+	// Same backpressure as the webhook path: when the camera's handlers are
+	// all busy, drop (and log) instead of queueing.
+	if !onvifEventTryAcquire(camID) {
+		logIt(LWARN, "onvif detection dropped (camera busy)", map[string]string{"camera": cam.Name, "type": dtype})
+		return
+	}
+	defer onvifEventRelease(camID)
+	if handleRawOnvifEvent(app, camID, cam.Name, dtype, recordingsSource(app, cam, camID)) {
+		logIt(LINFO, "onvif detection", map[string]string{"camera": cam.Name, "type": dtype})
+	}
+}
+
 // onvifEventLoop drives motion detection for one camera. It prefers the
 // push-based WS-Base webhook (camera POSTs events to our /onvif/notify URL):
 // this is the only working path on Tapo firmwares where PullPoint returns a
@@ -930,6 +1066,7 @@ func onvifEventLoop(app *App, cam *CameraCfg, camID string) {
 	var lastLog int64
 	var retryBase, retryMax = onvifSubscribeRetry, onvifSubscribeRetryMax
 	var retry = retryBase
+	var grace = onvifPullFaultGrace
 	for {
 		// 1) Try the webhook (preferred). If it succeeds, events arrive via the
 		// HTTP notify endpoint and we only need to renew the subscription.
@@ -948,7 +1085,7 @@ func onvifEventLoop(app *App, cam *CameraCfg, camID string) {
 		// only PullPoint here left a camera that was offline at boot (or at a
 		// renewal) without detection forever on firmwares whose PullPoint
 		// always faults, since the working webhook was never attempted again.
-		var uri, err = onvifEventSubscribe(cam)
+		var sub, err = onvifEventSubscribe(cam)
 		if err != nil {
 			if time.Now().Unix()-lastLog >= 60 {
 				lastLog = time.Now().Unix()
@@ -962,38 +1099,14 @@ func onvifEventLoop(app *App, cam *CameraCfg, camID string) {
 		retry = retryBase
 		logIt(LINFO, "onvif motion via pullpoint subscribed", map[string]string{"camera": cam.Name})
 		// Poll messages from the pullpoint subscription.
-		for {
-			var raw, perr = onvifPullOnce(uri, cam)
-			if perr != nil {
-				logIt(LWARN, "onvif motion: pullpoint poll failed", map[string]string{"camera": cam.Name, "error": perr.Error()})
-				break
-			}
-			if raw == nil {
-				time.Sleep(2 * time.Second)
-				continue
-			}
-			var dtype, active = onvifEventActive(raw)
-			if dtype != "" {
-				setCamActive(camID, active)
-			} else if !active {
-				// no recognized topic but explicit false -> clear active
-				setCamActive(camID, false)
-			}
-			if active && dtype != "" {
-				// Same backpressure as the webhook path: when the camera's
-				// handlers are all busy, drop (and log) instead of queueing.
-				if !onvifEventTryAcquire(camID) {
-					logIt(LWARN, "onvif detection dropped (camera busy)", map[string]string{"camera": cam.Name, "type": dtype})
-					continue
-				}
-				func() {
-					defer onvifEventRelease(camID)
-					if handleRawOnvifEvent(app, camID, cam.Name, dtype, recordingsSource(app, cam, camID)) {
-						logIt(LINFO, "onvif detection", map[string]string{"camera": cam.Name, "type": dtype})
-					}
-				}()
-			}
+		worked, perr := onvifPullLoop(app, cam, camID, sub, grace)
+		logIt(LWARN, "onvif motion: pullpoint subscription lost, subscribing again", map[string]string{"camera": cam.Name, "error": perr.Error()})
+		if worked {
+			grace = onvifPullFaultGrace
+		} else {
+			grace = min(grace*2, retryMax)
 		}
+		sub.unsubscribe(cam)
 		// Pullpoint broke: re-subscribe after a pause.
 		time.Sleep(5 * time.Second)
 	}

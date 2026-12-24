@@ -103,10 +103,6 @@ func s3PutObject(app *App, key string, r io.Reader, size int64, contentType stri
 	if err != nil {
 		return err
 	}
-	var storageClass = "ONEZONE_IA"
-	if sc.StorageClass != "" {
-		storageClass = sc.StorageClass
-	}
 	var fullKey = key
 	if sc.Prefix != "" {
 		fullKey = strings.Trim(sc.Prefix, "/") + "/" + strings.TrimLeft(key, "/")
@@ -116,9 +112,12 @@ func s3PutObject(app *App, key string, r io.Reader, size int64, contentType stri
 	defer putCancel()
 	_, err = client.PutObject(putCtx, sc.Bucket, fullKey, r, size, minio.PutObjectOptions{
 		ContentType:  contentType,
-		StorageClass: storageClass,
+		StorageClass: sc.StorageClass, // "" = the server's default
 	})
 	if err != nil {
+		if minio.ToErrorResponse(err).Code == "InvalidStorageClass" {
+			return fmt.Errorf("%w (storage.s3.storage_class %q is not supported by this server: remove it or use STANDARD)", err, sc.StorageClass)
+		}
 		return err
 	}
 	logIt(LINFO, "s3 object uploaded", map[string]string{"key": fullKey, "bucket": sc.Bucket, "bytes": strconv.FormatInt(size, 10)})

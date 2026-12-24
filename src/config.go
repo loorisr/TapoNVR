@@ -298,8 +298,9 @@ type S3Cfg struct {
 	AccessKey string `yaml:"access_key"`
 	SecretKey string `yaml:"secret_key"`
 	Prefix    string `yaml:"prefix"`
-	// StorageClass is the S3 storage class applied to every uploaded object
-	// (default ONEZONE_IA).
+	// StorageClass is the S3 storage class applied to every uploaded object.
+	// Empty (default) lets the server choose: classes such as ONEZONE_IA exist
+	// on AWS only, and MinIO refuses the upload.
 	StorageClass string `yaml:"storage_class"`
 }
 
@@ -667,7 +668,7 @@ func configDefaults(c *Config) {
 	c.Storage.S3.AccessKey = ""
 	c.Storage.S3.SecretKey = ""
 	c.Storage.S3.Prefix = "recordings"
-	c.Storage.S3.StorageClass = "ONEZONE_IA"
+	c.Storage.S3.StorageClass = ""
 	c.Storage.MaxDiskPct = 0
 	c.Storage.MinFreeGB = 0
 	c.Alerts.Pushover.Enabled = false
