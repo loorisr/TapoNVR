@@ -19,12 +19,15 @@ RUN --mount=type=cache,target=/go/pkg/mod go mod download
 # Copy only Go sources — webui/config/data changes must not bust the build cache
 COPY src/ ./src/
 
+# Reported by --version, the startup log and the Status tab.
+ARG VERSION=dev
+
 # Build static binary (modernc/sqlite is pure Go, no CGO needed)
 # Sources are in ./src (package main)
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
     CGO_ENABLED=0 GOOS="${TARGETOS:-linux}" GOARCH="${TARGETARCH:-amd64}" GOARM="${TARGETVARIANT#v}" \
-    go build -trimpath -buildvcs=false -ldflags="-s -w" -o /out/taponvr ./src \
+    go build -trimpath -buildvcs=false -ldflags="-s -w -X main.version=${VERSION}" -o /out/taponvr ./src \
     && chmod +x /out/taponvr \
     && mkdir -p /out/blank-data && chmod 770 /out/blank-data
 
