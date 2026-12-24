@@ -1012,13 +1012,17 @@ function visionStatusHTML(st, w) {
 // compressionHTML renders record.compression: state, clips done, space saved.
 function compressionHTML(c) {
   if (!c || !c.enabled) return pill(false);
-  var meta = [];
+  var meta = [], state = pill(true);
+  if (!c.available) {
+    state = "<span class='badge' style='background:#da3633' title='" + esc("record.compression.encoder_path: " + (c.problem || "")) + "'>NO ENCODER</span>";
+    meta.push("clips are not compressed: use the -gpu image");
+  }
   if (c.running) meta.push("working…");
   if (c.encoder) meta.push(c.encoder === "vaapi" ? "GPU" : "CPU");
   meta.push(esc(c.done) + " clip(s)");
   if (+c.saved_bytes > 0) meta.push(esc(fmtSize(+c.saved_bytes)) + " saved");
   if (+c.failed > 0) meta.push(esc(c.failed) + " failed");
-  return pill(true) + " <span class='meta'>" + meta.join(" · ") + "</span>";
+  return state + " <span class='meta'>" + meta.join(" · ") + "</span>";
 }
 function statCard(label, value) {
   return "<div class='stat-card'><div class='stat-label'>" + esc(label) + "</div><div class='stat-value'>" + value + "</div></div>";
