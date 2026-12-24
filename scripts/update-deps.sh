@@ -14,6 +14,8 @@
 #   GO2RTC is pinned via ARG GO2RTC_VERSION — the script verifies its download
 #   URL still resolves (pre-1.9 releases were deleted upstream and 404, so a
 #   stale pin silently breaks `docker compose build`).
+#   The encoder sources (ffmpeg, x264) are pinned by checksum in
+#   build-encoder.sh: newer versions are reported, never applied.
 #
 set -euo pipefail
 
@@ -25,7 +27,7 @@ CHECK=0
 SKIP_VERIFY=0
 
 usage() {
-  sed -n '2,15p' "$0"
+  sed -n '3,/^set -/{/^set -/!p}' "$0"
 }
 
 for arg in "$@"; do
@@ -52,7 +54,8 @@ cd "$ROOT"
 
 DOCKERFILE="$ROOT/Dockerfile"
 GOMOD="$ROOT/go.mod"
-WORKFLOW="$ROOT/.github/workflows/docker-publish.yml"
+WORKFLOWS="$ROOT/.github/workflows"
+ENCODER="$ROOT/scripts/build-encoder.sh"
 
 NEEDS_UPDATE=0  # set to 1 in --check mode when something is outdated
 CHANGED=0       # set to 1 when a file was modified on disk
@@ -248,6 +251,26 @@ if [ "$DO_DOCKER" -eq 1 ]; then
     fi
   fi
 
+  # --- encoder sources of the gpu image: report only ---
+  # A new version needs a new checksum and a trial of the image, on the GPU too.
+  report_encoder() {
+    # $1 = name, $2 = pinned version, $3 = latest ("" = lookup failed), $4 = settings to edit
+    if [ -z "$3" ]; then
+      warn "could not resolve latest $1 — pinned at $2"
+    elif [ "$2" = "$3" ]; then
+      ok "$1 $2 already latest"
+    else
+      log "[update available] $1 $2 -> $3 (by hand: $4 in scripts/$(basename "$ENCODER"))"
+      NEEDS_UPDATE=1
+    fi
+  }
+  LATEST_FFMPEG="$(curl -fsSL --max-time 30 https://ffmpeg.org/releases/ 2>/dev/null \
+    | grep -oE 'ffmpeg-[0-9]+(\.[0-9]+)+\.tar\.xz' | sed -E 's|ffmpeg-(.*)\.tar\.xz|\1|' | sort -Vu | tail -n1 || true)"
+  report_encoder ffmpeg "$(sed -n 's/^FFMPEG_VERSION=//p' "$ENCODER")" "$LATEST_FFMPEG" "FFMPEG_VERSION, FFMPEG_SHA256"
+  LATEST_X264="$(curl -fsSL --max-time 30 'https://code.videolan.org/api/v4/projects/videolan%2Fx264/repository/branches/stable' 2>/dev/null \
+    | grep -oE '"id":"[0-9a-f]{40}"' | head -n1 | cut -d'"' -f4 || true)"
+  report_encoder x264 "$(sed -n 's/^X264_COMMIT=//p' "$ENCODER")" "$LATEST_X264" "X264_COMMIT, X264_SHA256"
+
   # --- compose images: report only (already floating) ---
   for img in "eclipse-mosquitto:2" "minio/minio:latest"; do
     if grep -Eq "${img%%:*}" "$ROOT/docker-compose.yml" 2>/dev/null; then
@@ -260,43 +283,40 @@ fi
 # 3. GitHub Actions pins
 # =====================================================================
 if [ "$DO_ACTIONS" -eq 1 ]; then
-  if [ ! -f "$WORKFLOW" ]; then
-    warn "workflow not found at $WORKFLOW — skipping"
-  else
-    log "GitHub Actions: checking pins in $(basename "$WORKFLOW")"
-    # Unique owner/repo list parsed from `uses:` lines.
-    ACTIONS_REPOS="$(grep -oE 'uses:[[:space:]]+[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+@v[0-9]+' "$WORKFLOW" \
-      | sed -E 's|uses:[[:space:]]+||; s|@v[0-9]+||' | sort -u)"
-    for repo in $ACTIONS_REPOS; do
-      cur_ver="$(grep -m1 -E "uses:[[:space:]]+${repo}@v[0-9]+" "$WORKFLOW" | grep -oE '@v[0-9]+' | grep -oE '[0-9]+')"
-      latest_tag="$(github_latest_tag "$repo" || true)"
-      if [ -z "$latest_tag" ]; then
-        warn "$repo: could not resolve latest release (rate limit/offline?) — leaving as-is"
-        continue
-      fi
-      # Normalise "v7" / "7" / "v7.1.0" to major number for comparison.
-      latest_major="$(printf '%s' "$latest_tag" | grep -oE '[0-9]+' | head -n1)"
-      if [ -z "$latest_major" ]; then
-        warn "$repo: unparseable tag $latest_tag — leaving as-is"
-        continue
-      fi
-      if [ "$cur_ver" = "$latest_major" ]; then
-        ok "$repo@v$cur_ver already latest"
-      elif [ "$latest_major" -gt "$cur_ver" ] 2>/dev/null; then
-        if [ "$CHECK" -eq 1 ]; then
-          log "[would update] $repo@v$cur_ver -> @v$latest_major (latest tag $latest_tag)"
-          NEEDS_UPDATE=1
-        else
-          # Only bump the major pin (vN), preserving action major-tracking convention.
-          sed -i -E "s|(uses:[[:space:]]+${repo}@)v[0-9]+|\1v${latest_major}|g" "$WORKFLOW"
-          CHANGED=1
-          log "$repo@v$cur_ver -> @v$latest_major (latest tag $latest_tag)"
-        fi
+  log "GitHub Actions: checking pins in .github/workflows/"
+  # Unique owner/repo list parsed from `uses:` lines.
+  ACTIONS_REPOS="$(grep -hoE 'uses:[[:space:]]+[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+@v[0-9]+' "$WORKFLOWS"/*.yml \
+    | sed -E 's|uses:[[:space:]]+||; s|@v[0-9]+||' | sort -u)"
+  for repo in $ACTIONS_REPOS; do
+    # The oldest pin, if the workflows disagree.
+    cur_ver="$(grep -hoE "uses:[[:space:]]+${repo}@v[0-9]+" "$WORKFLOWS"/*.yml | grep -oE '[0-9]+$' | sort -n | head -n1)"
+    latest_tag="$(github_latest_tag "$repo" || true)"
+    if [ -z "$latest_tag" ]; then
+      warn "$repo: could not resolve latest release (rate limit/offline?) — leaving as-is"
+      continue
+    fi
+    # Normalise "v7" / "7" / "v7.1.0" to major number for comparison.
+    latest_major="$(printf '%s' "$latest_tag" | grep -oE '[0-9]+' | head -n1)"
+    if [ -z "$latest_major" ]; then
+      warn "$repo: unparseable tag $latest_tag — leaving as-is"
+      continue
+    fi
+    if [ "$cur_ver" = "$latest_major" ]; then
+      ok "$repo@v$cur_ver already latest"
+    elif [ "$latest_major" -gt "$cur_ver" ] 2>/dev/null; then
+      if [ "$CHECK" -eq 1 ]; then
+        log "[would update] $repo@v$cur_ver -> @v$latest_major (latest tag $latest_tag)"
+        NEEDS_UPDATE=1
       else
-        ok "$repo@v$cur_ver newer than remote v$latest_major? — leaving as-is"
+        # Only bump the major pin (vN), preserving action major-tracking convention.
+        sed -i -E "s|(uses:[[:space:]]+${repo}@)v[0-9]+|\1v${latest_major}|g" "$WORKFLOWS"/*.yml
+        CHANGED=1
+        log "$repo@v$cur_ver -> @v$latest_major (latest tag $latest_tag)"
       fi
-    done
-  fi
+    else
+      ok "$repo@v$cur_ver newer than remote v$latest_major? — leaving as-is"
+    fi
+  done
 fi
 
 # =====================================================================

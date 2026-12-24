@@ -21,21 +21,7 @@ permissions:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Check out
-        uses: actions/checkout@v7
-
-      - name: Set up Go
-        uses: actions/setup-go@v7
-        with:
-          go-version-file: go.mod
-
-      - name: Vet
-        run: go vet ./src/
-
-      - name: Test
-        run: go test -race ./src/
+    uses: ./.github/workflows/tests.yml
 
   build-and-push:
     # Never publish an image whose tests fail.
@@ -54,6 +40,14 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Shown by --version, in the startup log and in the Status tab.
+      - name: Name the version
+        id: version
+        run: |
+          v="$GITHUB_REF_NAME"
+          [ "$GITHUB_REF_TYPE" = tag ] || v="$v-${GITHUB_SHA::7}"
+          echo "version=$v" >> "$GITHUB_OUTPUT"
 
       - name: Extract tags and labels
         id: meta
@@ -74,6 +68,7 @@ jobs:
           # arm64 covers Raspberry Pi 4/5, arm/v7 older 32-bit Pi OS installs.
           platforms: linux/amd64,linux/arm64,linux/arm/v7
           push: true
+          build-args: VERSION=${{ steps.version.outputs.version }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
@@ -99,6 +94,7 @@ jobs:
           target: gpu
           platforms: linux/amd64
           push: true
+          build-args: VERSION=${{ steps.version.outputs.version }}
           tags: ${{ steps.meta-gpu.outputs.tags }}
           labels: ${{ steps.meta-gpu.outputs.labels }}
           # Own cache scope: both builds would otherwise overwrite each other's.

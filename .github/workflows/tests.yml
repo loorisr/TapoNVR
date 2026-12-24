@@ -1,0 +1,72 @@
+# Runs on every pull request, and before any image is published (called by
+# docker-publish.yml).
+name: Tests
+
+on:
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  go:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Format
+        run: test -z "$(gofmt -l src | tee /dev/stderr)"
+
+      - name: Vet
+        run: go vet ./src/
+
+      - name: Test
+        run: go test -race ./src/
+
+      - name: Web UI syntax
+        run: |
+          cp webui/dist/app.js "$RUNNER_TEMP/app.mjs" # .mjs: it is a module
+          node --check "$RUNNER_TEMP/app.mjs"
+
+  # The unit tests use a fake encoder: compress a clip with the real one, inside
+  # the image that ships it (on the CPU, there is no Intel GPU here).
+  gpu-image:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build the gpu image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          target: gpu
+          platforms: linux/amd64
+          load: true
+          tags: taponvr:test-gpu
+          cache-from: |
+            type=gha
+            type=gha,scope=gpu
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Compress a clip in it
+        run: |
+          mkdir -p "$RUNNER_TEMP/t"
+          CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/t/taponvr.test" ./src/
+          docker run --rm -v "$RUNNER_TEMP/t:/t:ro" -e TAPONVR_TEST_ENCODER=/usr/lib/taponvr/ffmpeg \
+            --entrypoint /t/taponvr.test taponvr:test-gpu -test.v -test.run 'TestCompressRealEncoder$' | tee "$RUNNER_TEMP/out"
+          grep -q -- '--- PASS: TestCompressRealEncoder' "$RUNNER_TEMP/out"

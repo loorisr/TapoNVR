@@ -462,14 +462,19 @@ func TestCompressionConfig(t *testing.T) {
 	}
 }
 
-// TestCompressRealEncoder runs the shipped encoder on a real clip:
-// TAPONVR_TEST_ENCODER=<ffmpeg> TAPONVR_TEST_CLIP=<mp4> go test -run RealEncoder ./src
+// TestCompressRealEncoder runs the shipped encoder, on a real clip if one is
+// given (CI runs it on the synthetic one, in the gpu image):
+// TAPONVR_TEST_ENCODER=<ffmpeg> [TAPONVR_TEST_CLIP=<mp4>] go test -run RealEncoder ./src
 func TestCompressRealEncoder(t *testing.T) {
-	var enc, src = os.Getenv("TAPONVR_TEST_ENCODER"), os.Getenv("TAPONVR_TEST_CLIP")
-	if enc == "" || src == "" {
-		t.Skip("TAPONVR_TEST_ENCODER / TAPONVR_TEST_CLIP not set")
+	var enc = os.Getenv("TAPONVR_TEST_ENCODER")
+	if enc == "" {
+		t.Skip("TAPONVR_TEST_ENCODER not set")
 	}
 	app, clip, _ := compressFixture(t)
+	var src = clip
+	if p := os.Getenv("TAPONVR_TEST_CLIP"); p != "" {
+		src = p
+	}
 	data, err := os.ReadFile(src)
 	if err != nil {
 		t.Fatal(err)

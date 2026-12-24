@@ -1,0 +1,10 @@
+version: "2"
+linters:
+  settings:
+    staticcheck:
+      # Style suggestions (QF, ST) are left out.
+      checks: ["all", "-QF*", "-ST*"]
+  exclusions:
+    presets:
+      # Unchecked Close, Flush, Print... errors.
+      - std-error-handling
