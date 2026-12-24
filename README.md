@@ -7,7 +7,7 @@
 
 <p align="center">
   <a href="https://go.dev/"><img src="https://img.shields.io/badge/Go-1.27%2B-00ADD8?logo=go&logoColor=white" alt="Go 1.27+"></a>
-  <img src="https://img.shields.io/badge/image-~40%20MB-2496ED?logo=docker&logoColor=white" alt="Docker image ~40 MB">
+  <img src="https://img.shields.io/badge/image-~30%20MB-2496ED?logo=docker&logoColor=white" alt="Docker image ~30 MB">
   <img src="https://img.shields.io/badge/ffmpeg-not%20required-success" alt="No ffmpeg required">
 </p>
 
@@ -16,8 +16,8 @@ It records clips and snapshots around detections, keeps a RAM-backed pre-roll
 buffer, and serves a multi-camera live view — all from a single Go binary and one
 YAML file.
 
-> **Design goal:** keep the server as small as possible. Video is never
-> re-encoded, and detection is delegated to the camera (ONVIF events or the AI
+> **Design goal:** keep the server as small as possible. Live video is
+> never re-encoded, and detection is delegated to the camera (ONVIF events or the AI
 > boxes already embedded in the H.264 stream). A local YOLO sidecar is optional.
 
 ## Contents
@@ -43,18 +43,18 @@ YAML file.
 | Criterion | **TapoNVR** | **LightNVR** | **Frigate** |
 |-----------|-------------|--------------|-------------|
 | **Philosophy** | Ultra-light, Tapo/ONVIF-focused, no local ML | Lightweight general-purpose NVR with NVR-side detection | Full NVR with local AI and Home Assistant integration |
-| **Docker image size** | **~40 MB** (Go binary + go2rtc, distroless, **no ffmpeg**, no shell) | **~875 MB** | **~6.97 GB** |
+| **Docker image size** | **~30 MB** (Go binary + go2rtc, distroless, **no ffmpeg**, no shell); ~60 MB for the `-gpu` variant | **~875 MB** | **~6.97 GB** |
 | **Idle RAM (1 camera)** | **~40–80 MB** + 512 MB tmpfs buffer (RAM, no disk wear) | ~200–400 MB | ~800 MB – 1.5 GB (no Coral), ~500 MB with Coral |
 | **RAM while recording** | ~80–120 MB + buffer | ~300–500 MB | ~1–2.5 GB (decode + TensorFlow/OpenVINO) |
 | **CPU** | Very low (Go/gortsplib, no transcoding) | Low–medium | High (decode + inference) |
 | **Detection** | ONVIF webhook **and/or** SEI boxes + type read from the RTSP stream (person/vehicle/pet/motion) — no broken PullPoint | NVR-side motion detection | Local AI (person, car, etc.) via Coral/GPU |
 | **Pre-roll** | Yes, ring buffer in tmpfs (`pre_detection` seconds before the event) | Yes (config-dependent) | Yes (event recording) |
-| **Dependencies** | Go + go2rtc (no ffmpeg) | FFmpeg included | FFmpeg + Python + ML model + Coral/GPU drivers |
+| **Dependencies** | Go + go2rtc (no ffmpeg; a minimal one only in the `-gpu` image) | FFmpeg included | FFmpeg + Python + ML model + Coral/GPU drivers |
 | **Setup complexity** | 1 binary, 1 YAML file, `docker compose up` | 1 container, configuration UI | Compose + extensive YAML, MQTT, Coral recommended |
 | **Best for** | 1–8 Tapo/ONVIF cameras, light NAS, Pi 4/5, low power | Small generic NVR without heavy AI | Setups requiring local AI and deep Home Assistant integration |
 
-> **In short:** TapoNVR targets the *minimum viable NVR*: about **22× smaller**
-> than LightNVR and **175× smaller** than Frigate, with 5–10× less RAM and
+> **In short:** TapoNVR targets the *minimum viable NVR*: about **30× smaller**
+> than LightNVR and **230× smaller** than Frigate, with 5–10× less RAM and
 > near-zero CPU because detection is delegated to the camera. If you need local
 > AI independent of the camera, Frigate remains the reference — at the cost of a
 > ~7 GB image and much higher RAM/CPU/GPU requirements.
@@ -78,7 +78,8 @@ YAML file.
 **Integrations and operations**
 - Local storage plus S3-compatible upload (MinIO, Cloudflare R2, …).
 - MQTT events, Pushover notifications (optional best-frame attachment using the largest matching SEI box) and ONVIF PTZ control.
-- Single binary, distroless Docker image, no ffmpeg and no shell.
+- Single binary, distroless Docker image, no shell; ffmpeg is never used on the live path.
+- Optional background compression and downscaling of older clips (Intel GPU or CPU, `-gpu` image).
 - HTTP Basic Auth and reverse-proxy-friendly deployment.
 
 ## Dependencies
@@ -92,6 +93,8 @@ YAML file.
   ONVIF `GetSnapshotUri` + HTTP Digest — no `ffmpeg` required.
 - **RTSP SEI detection** via Go (`gortsplib/v5` H.264 depacketization) — reads
   the camera's AI boxes/type from the H.264 stream, no `ffmpeg` required.
+- **Clip compression** (optional, `record.compression`) — a minimal `ffmpeg`
+  (x264 + Intel VAAPI only) shipped in the `-gpu` image.
 - **MinIO** (optional) — local S3-compatible object store for `storage.enabled`.
 
 > **Source layout:** the sources live in `src/` as one `main` package, split by
@@ -156,6 +159,7 @@ See `config.example.yaml` for the full file. Key settings:
 | `record.pre_detection` / `record.post_detection` | Seconds recorded before and after a detection |
 | `record.enabled` | Master switch for clip recording (default `true`) |
 | `record.rearm_s` | Re-arm on absence for recordings (default `0` = off: an object staying in view is recorded as back-to-back clips). When set, once a camera+type was recorded no new detection (clip, snapshots, alerts) starts for that type until the camera has gone `rearm_s` seconds without an event of that type; raw events are still logged and another type is still recorded |
+| `record.compression.*` | Background compression/downscaling of older clips, off by default ([details](#clip-compression)) |
 | `record.snapshots.enabled` | Master switch for snapshots (default `true`) |
 | `record.snapshots.count` / `record.snapshots.interval_s` | Snapshots per detection and minimum delay between captures (`count: -1` = shoot while motion is active, capped at 60 shots / 180 s) |
 | `storage.enabled` / `storage.s3.*` | S3-compatible upload (MinIO, R2, …) |
@@ -391,6 +395,68 @@ The legacy aliases `buffer_seconds` / `clip_seconds` are still accepted.
 
 `record.mode: event` keeps the legacy behaviour (no pre-roll; one clip recorded
 from the event time).
+
+### Clip compression
+
+Clips are stored exactly as the camera encoded them (a 4 Mb/s stream is
+~30 MB per minute). `record.compression` re-encodes the older ones in the
+background, optionally at a lower resolution, one at a time and at the lowest
+CPU priority. It is **off by default** and needs the `-gpu` image (amd64),
+which also compresses on the CPU when there is no usable GPU:
+
+| Image | Architectures | Clip compression | Size |
+|-------|---------------|------------------|------|
+| `ghcr.io/loorisr/taponvr:latest` | amd64, arm64, arm/v7 | no | ~30 MB |
+| `ghcr.io/loorisr/taponvr:latest-gpu` | amd64 | yes (Intel GPU or CPU) | ~60 MB |
+
+To build it yourself: `docker build --target gpu -t taponvr:gpu .`, or uncomment
+`target: gpu` in `docker-compose.yml`.
+
+```yaml
+record:
+  compression:
+    enabled: true
+    after_hours: 24      # keep the original this long (0 = compress right away)
+    max_height: 1080     # 2880x1620 becomes 1920x1080; 0 = keep the size
+    crf: 32              # quality, 18-40: higher = smaller and less detailed
+```
+
+| Key | Default | Description |
+|-----|---------|-------------|
+| `enabled` | `false` | Turn compression on |
+| `after_hours` | `24` | Age before a clip is compressed |
+| `max_height` | `1080` | Taller clips are reduced to this height, ratio kept, never enlarged (`0` = no resizing) |
+| `crf` | `32` | Quality (18–40). Also used as the constant QP on the GPU |
+| `preset` | `veryfast` | CPU encoder speed (`ultrafast` … `slow`: slower = a little smaller) |
+| `threads` | `2` | CPU cores used at most |
+| `vaapi_device` | `/dev/dri/renderD128` | Intel GPU, used when present (`""` = CPU only) |
+| `encoder_path` | `/usr/lib/taponvr/ffmpeg` | Encoder binary; outside Docker, any `ffmpeg` with `libx264` works |
+
+**This is lossy and permanent:** the original is replaced. It only happens once
+the new file was read back and has the same duration, number of frames and first
+picture. Otherwise, or when it would save less than 10 %, the original is kept.
+**Lock a recording to keep it untouched.** With S3 upload on, a clip is
+compressed only after its upload, so the bucket keeps the original. Clips
+recorded before the option was enabled are compressed too. The Status tab shows
+the number of clips done and the space saved.
+
+**Intel GPU (Quick Sync).** On an Intel GPU with low-power H.264 encoding (N100
+and other recent chips; Alder Lake-N needs Linux 6.2+ on the host), give the
+container access to the GPU:
+
+```yaml
+    devices:
+      - /dev/dri:/dev/dri
+    group_add:
+      - "993"   # the number printed by: stat -c %g /dev/dri/renderD128
+```
+
+If the GPU cannot be used, a warning is logged and the CPU does the work.
+
+**Licence.** The encoder in the `-gpu` image is a build of ffmpeg with x264, under the
+GNU GPL v2 or later. It is a separate program, built from unmodified sources by
+[`scripts/build-encoder.sh`](scripts/build-encoder.sh); licence texts and source
+URLs are in the image under `/usr/lib/taponvr/licenses/`.
 
 ## API
 

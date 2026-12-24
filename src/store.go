@@ -115,6 +115,9 @@ func openDB(path string) (*DB, error) {
 		"ALTER TABLE detections ADD COLUMN llm_at INTEGER DEFAULT 0",
 		"ALTER TABLE detections ADD COLUMN llm_ms REAL DEFAULT 0",
 		"ALTER TABLE detections ADD COLUMN llm_images INTEGER DEFAULT 0",
+		// Clip compression outcome and bytes saved (compress.go).
+		"ALTER TABLE detections ADD COLUMN clip_comp INTEGER DEFAULT 0",
+		"ALTER TABLE detections ADD COLUMN clip_saved INTEGER DEFAULT 0",
 	} {
 		if _, err := store.db.Exec(mig); err != nil {
 			logIt(LDEBUG, "db migration skipped", map[string]string{"sql": mig, "error": err.Error()})

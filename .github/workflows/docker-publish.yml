@@ -4,6 +4,9 @@
 # (needs no extra setup; the `packages: write` permission below is what
 # grants the push). First push creates the package (private by default —
 # flip to public under Package settings if you want anonymous pulls).
+# Two images are published: the standard one (every architecture) and a "-gpu"
+# variant (amd64) with the clip encoder and the Intel GPU driver, e.g. latest
+# and latest-gpu.
 name: Build and publish Docker image
 
 on:
@@ -75,3 +78,31 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Extract tags and labels (gpu)
+        id: meta-gpu
+        uses: docker/metadata-action@v6
+        with:
+          images: ghcr.io/${{ github.repository }}
+          flavor: |
+            suffix=-gpu,onlatest=true
+          tags: |
+            type=ref,event=branch
+            type=ref,event=tag
+            type=sha,prefix=,format=short
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Build and push (gpu)
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          target: gpu
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta-gpu.outputs.tags }}
+          labels: ${{ steps.meta-gpu.outputs.labels }}
+          # Own cache scope: both builds would otherwise overwrite each other's.
+          cache-from: |
+            type=gha
+            type=gha,scope=gpu
+          cache-to: type=gha,mode=max,scope=gpu
