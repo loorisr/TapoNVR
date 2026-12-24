@@ -70,6 +70,16 @@ func initToggle(key string, def bool, set func(bool)) {
 	set(def)
 }
 
+// initMasterToggle is initToggle for a feature that stays off while its YAML
+// master switch (vision.enabled, llm.enabled) is off, whatever was persisted.
+// Nothing is stored in that case: the OFF would pass for the user's choice once
+// the YAML enables the feature again.
+func initMasterToggle(key string, enabled bool, set func(bool)) {
+	if enabled {
+		initToggle(key, true, set)
+	}
+}
+
 // ---------------- detect: global on/off toggle ----------------
 
 // detectionMtx guards the global record-detections switch.

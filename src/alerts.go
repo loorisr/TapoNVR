@@ -370,6 +370,7 @@ func visionResultsForPush(app *App, det *Detection, cands []snapCandidate) map[s
 			if err != nil {
 				visionNoteFailure()
 				logIt(LDEBUG, "vision best-frame analyze failed", map[string]string{"id": det.id, "path": c.path, "error": err.Error()})
+				ch <- result{path: c.path} // or the alert waits for the whole budget
 				return
 			}
 			visionNoteSuccess()
@@ -383,7 +384,9 @@ func visionResultsForPush(app *App, det *Detection, cands []snapCandidate) map[s
 	for i := 0; i < len(todo); i++ {
 		select {
 		case r := <-ch:
-			out[r.path] = r.vr
+			if r.vr != nil {
+				out[r.path] = r.vr
+			}
 		case <-deadline:
 			logIt(LWARN, "vision best-frame selection timed out", map[string]string{"id": det.id, "analyzed": fmt.Sprintf("%d/%d", len(out), len(todo))})
 			return out

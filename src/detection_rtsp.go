@@ -149,9 +149,8 @@ func parseDetectedBox(rec []byte) (detBox, bool) {
 	if len(rec) < 34 || rec[0] != 0x01 || rec[1] != 0x01 {
 		return detBox{}, false
 	}
-	var score = float32(0)
 	var bits = uint32(rec[27])<<24 | uint32(rec[28])<<16 | uint32(rec[29])<<8 | uint32(rec[30])
-	score = math.Float32frombits(bits)
+	var score = math.Float32frombits(bits)
 	return normBox(detBox{
 		// This format carries no type enum; report it as motion.
 		Type:  "motion",
@@ -319,30 +318,6 @@ func detEventRelease(camID string) {
 	case <-s:
 	default:
 	}
-}
-
-// detectionRTSPStop closes the package-level stop channel so watchdog/readLoop
-// goroutines exit on shutdown. Safe to call once via sync.Once semantics.
-var detectionRTSPStopMtx sync.Mutex
-var detectionRTSPStop = make(chan struct{})
-var detectionRTSPStopped bool
-
-// stopDetectionRTSP signals all RTSP detection loops to exit.
-func stopDetectionRTSP() {
-	detectionRTSPStopMtx.Lock()
-	defer detectionRTSPStopMtx.Unlock()
-	if detectionRTSPStopped {
-		return
-	}
-	detectionRTSPStopped = true
-	close(detectionRTSPStop)
-	rtspDetMtx.Lock()
-	rtspDetectors = map[string]*rtspDetector{}
-	rtspDetMtx.Unlock()
-}
-
-func detectionRTSPStoppedCh() <-chan struct{} {
-	return detectionRTSPStop
 }
 
 // rtspDetector holds the per-camera SEI state machine. A type is emitted at
@@ -703,54 +678,40 @@ func (d *rtspDetector) onBoxes(boxes []detBox) {
 func (d *rtspDetector) watchdog() {
 	var ticker = time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
-	for {
-		select {
-		case <-detectionRTSPStoppedCh():
-			return
-		case now := <-ticker.C:
-			// Effective hold honors the per-camera runtime override (override
-			// wins over config).
-			var baseHold = int(d.hold / time.Second)
-			if d.app != nil && d.app.cfg != nil {
-				if cam, _ := cameraByID(d.app, d.camID); cam != nil {
-					baseHold = camHoldS(d.app.cfg, cam)
-				}
+	for now := range ticker.C {
+		// Effective hold honors the per-camera runtime override (override
+		// wins over config).
+		var baseHold = int(d.hold / time.Second)
+		if d.app != nil && d.app.cfg != nil {
+			if cam, _ := cameraByID(d.app, d.camID); cam != nil {
+				baseHold = camHoldS(d.app.cfg, cam)
 			}
-			var hold = time.Duration(getCamHold(d.camID, baseHold)) * time.Second
-			d.mu.Lock()
-			for t, seen := range d.active {
-				if now.Sub(seen) > hold {
-					delete(d.active, t)
-				}
+		}
+		var hold = time.Duration(getCamHold(d.camID, baseHold)) * time.Second
+		d.mu.Lock()
+		for t, seen := range d.active {
+			if now.Sub(seen) > hold {
+				delete(d.active, t)
 			}
-			var empty = len(d.active) == 0
-			d.mu.Unlock()
-			if empty {
-				if camIsActive(d.camID) {
-					setCamActiveSource(d.camID, "rtsp", false)
-				}
-			} else {
-				setCamActiveSource(d.camID, "rtsp", true)
+		}
+		var empty = len(d.active) == 0
+		d.mu.Unlock()
+		if empty {
+			if camIsActive(d.camID) {
+				setCamActiveSource(d.camID, "rtsp", false)
 			}
+		} else {
+			setCamActiveSource(d.camID, "rtsp", true)
 		}
 	}
 }
 
-// readLoop reconnects the RTSP reader with a short backoff until stopped.
+// readLoop reconnects the RTSP reader with a short backoff.
 func (d *rtspDetector) readLoop() {
 	for {
-		select {
-		case <-detectionRTSPStoppedCh():
-			return
-		default:
-		}
 		d.readOnce()
 		rtspStatBoxes(d.camID, nil, false)
-		select {
-		case <-detectionRTSPStoppedCh():
-			return
-		case <-time.After(3 * time.Second):
-		}
+		time.Sleep(3 * time.Second)
 	}
 }
 
@@ -1026,14 +987,9 @@ func serveRTSPBoxes(w http.ResponseWriter, r *http.Request, rec *Detection, f st
 	return true
 }
 
-// drawDetectionBoxes returns a JPEG with the RTSP boxes + type labels burned in
-// (no confidence: marker boxes carry none). Input JPEG/PNG, output JPEG.
-func drawDetectionBoxes(imgBytes []byte, boxes []detBox) ([]byte, error) {
-	return drawDetectionBoxesMax(imgBytes, boxes, 0)
-}
-
-// drawDetectionBoxesMax is drawDetectionBoxes with an optional long-edge cap
-// (0 = original size). The cap keeps thumbnail renders small enough to cache.
+// drawDetectionBoxesMax returns a JPEG with the RTSP boxes + type labels burned
+// in (no confidence: marker boxes carry none). Input JPEG/PNG, output JPEG. The
+// long-edge cap (0 = original size) keeps thumbnail renders small enough to cache.
 func drawDetectionBoxesMax(imgBytes []byte, boxes []detBox, maxPx int) ([]byte, error) {
 	if len(boxes) == 0 {
 		return nil, fmt.Errorf("no boxes")

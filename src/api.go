@@ -12,6 +12,7 @@ import (
 	"github.com/bluenviron/gortsplib/v5/pkg/description"
 	"github.com/bluenviron/gortsplib/v5/pkg/format"
 	"github.com/pion/rtp"
+	"hash/maphash"
 	"io"
 	"io/fs"
 	"mime"
@@ -225,20 +226,28 @@ func writeJSON(w http.ResponseWriter, status int, body string) {
 	_, _ = w.Write([]byte(body))
 }
 
-// authFailMtx bounds per-IP 401 bursts: 10 failures/min per IP, then 429.
+// authMaxFailures wrong credentials within a minute block an address until that
+// minute is over, even with the right password: accepting it would let a
+// password search go on.
+const authMaxFailures = 10
+
+// authFailEntry holds the wrong credentials (hashed) an address sent since then.
+// Repeats count once: a tab left open with an old password polls every few
+// seconds and must not lock its user out, and they teach an attacker nothing.
 type authFailEntry struct {
-	n     int
 	since time.Time
+	tried map[uint64]bool
 }
 
 var authFailMtx sync.Mutex
 var authFailMap = map[string]authFailEntry{}
+var authFailSeed = maphash.MakeSeed()
 
 // authOpenWarned logs the empty-password open-auth warning only once.
 var authOpenWarnedMtx sync.Mutex
 var authOpenWarned = false
 
-// authRateLimited reports whether ip exceeded 10 failures in the last minute.
+// authRateLimited reports whether ip is blocked after too many failures.
 func authRateLimited(ip string) bool {
 	authFailMtx.Lock()
 	defer authFailMtx.Unlock()
@@ -246,10 +255,10 @@ func authRateLimited(ip string) bool {
 	if time.Since(e.since) > time.Minute {
 		return false
 	}
-	return e.n >= 10
+	return len(e.tried) >= authMaxFailures
 }
 
-func authNoteFailure(ip string) {
+func authNoteFailure(ip string, user string, pass string) {
 	authFailMtx.Lock()
 	defer authFailMtx.Unlock()
 	var now = time.Now()
@@ -264,9 +273,11 @@ func authNoteFailure(ip string) {
 	}
 	var e = authFailMap[ip]
 	if now.Sub(e.since) > time.Minute {
-		e = authFailEntry{0, now}
+		e = authFailEntry{since: now, tried: map[uint64]bool{}}
 	}
-	e.n++
+	if len(e.tried) < authMaxFailures {
+		e.tried[maphash.String(authFailSeed, user+"\x00"+pass)] = true
+	}
 	authFailMap[ip] = e
 }
 
@@ -299,15 +310,18 @@ func authOK(app *App, w http.ResponseWriter, r *http.Request) bool {
 		return true
 	}
 	var u, p, ok = r.BasicAuth()
+	var ip = authClientIP(r)
+	// Only requests carrying credentials: the others are the browser's normal
+	// first contact and the container healthcheck, which both expect the 401.
+	if ok && authRateLimited(ip) {
+		secureHeaders(w)
+		w.Header().Set("Retry-After", "60")
+		w.WriteHeader(429)
+		_, _ = w.Write([]byte("too many wrong passwords: wait a minute"))
+		return false
+	}
 	if ok && subtle.ConstantTimeCompare([]byte(u), []byte(app.cfg.Server.Auth.Username)) == 1 && subtle.ConstantTimeCompare([]byte(p), []byte(app.cfg.Server.Auth.Password)) == 1 {
 		return true
-	}
-	var ip = authClientIP(r)
-	if authRateLimited(ip) {
-		secureHeaders(w)
-		w.WriteHeader(429)
-		_, _ = w.Write([]byte("rate limited"))
-		return false
 	}
 	// Only wrong credentials count toward the limit. A request without any
 	// Authorization header is the browser's normal first contact (it waits
@@ -315,7 +329,7 @@ func authOK(app *App, w http.ResponseWriter, r *http.Request) bool {
 	// many of them in parallel (assets, SSE, streams) and used to lock a
 	// legitimate user out with 429 before the login dialog was even answered.
 	if ok {
-		authNoteFailure(ip)
+		authNoteFailure(ip, u, p)
 	}
 	secureHeaders(w)
 	w.Header().Set("WWW-Authenticate", "Basic realm=\"taponvr\"")
@@ -351,7 +365,20 @@ func probeHost(h string) string {
 func serve(app *App, ctx context.Context) error {
 	initStreamProxy(app)
 	var mux = http.NewServeMux()
-	mux.HandleFunc("/stream/", func(w http.ResponseWriter, r *http.Request) {
+	// Live view and events never end by themselves: Shutdown would wait for its
+	// whole timeout as long as one browser tab is open.
+	var live, stopLive = context.WithCancel(context.Background())
+	defer stopLive()
+	var untilShutdown = func(h http.HandlerFunc) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			var ctx, cancel = context.WithCancel(r.Context())
+			defer cancel()
+			var detach = context.AfterFunc(live, cancel)
+			defer detach()
+			h(w, r.WithContext(ctx))
+		}
+	}
+	mux.HandleFunc("/stream/", untilShutdown(func(w http.ResponseWriter, r *http.Request) {
 		// Live streams are camera footage: same credentials as the UI. The
 		// browser sends cached Basic credentials on the WebSocket upgrade
 		// automatically, so video-rtc.js needs no changes.
@@ -359,7 +386,7 @@ func serve(app *App, ctx context.Context) error {
 			return
 		}
 		handleStream(w, r)
-	})
+	}))
 	// ONVIF cameras cannot do Basic auth: this endpoint stays open but is
 	// gated by a shared-secret path token inside handleOnvifNotify.
 	mux.HandleFunc("/onvif/notify", func(w http.ResponseWriter, r *http.Request) {
@@ -368,14 +395,14 @@ func serve(app *App, ctx context.Context) error {
 	mux.HandleFunc("/onvif/notify/", func(w http.ResponseWriter, r *http.Request) {
 		handleOnvifNotify(app, w, r)
 	})
-	mux.HandleFunc("/api/events", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/events", untilShutdown(func(w http.ResponseWriter, r *http.Request) {
 		// Detection SSE leaks camera names/types: same credentials as the UI.
 		// EventSource sends cached Basic credentials on same-origin requests.
 		if !authOK(app, w, r) {
 			return
 		}
 		handleEvents(app, w, r)
-	})
+	}))
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		handle(app, w, r)
 	})
@@ -394,6 +421,7 @@ func serve(app *App, ctx context.Context) error {
 		ReadTimeout:       60 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
+	srv.RegisterOnShutdown(stopLive)
 	var errCh = make(chan error, 1)
 	go func() { errCh <- srv.ListenAndServe() }()
 	select {
@@ -403,8 +431,8 @@ func serve(app *App, ctx context.Context) error {
 		}
 		return err
 	case <-ctx.Done():
-		// Bound shutdown below Docker's stop_grace_period: SSE clients and
-		// long media downloads get 8s, then main finalizes recordings.
+		// Bound shutdown below Docker's stop_grace_period: long media downloads
+		// get 8s, then main finalizes recordings.
 		var shutdownCtx, cancel = context.WithTimeout(context.Background(), 8*time.Second)
 		defer cancel()
 		if err := srv.Shutdown(shutdownCtx); err != nil {
@@ -427,18 +455,23 @@ func serve(app *App, ctx context.Context) error {
 // cannot be triggered by a web page. When both are absent, an X-Requested-With
 // header (AJAX) is also accepted; JSON automation without any of these headers
 // is still allowed so curl keeps working.
+// WebSockets are checked too: they are GET requests, but a foreign page may read
+// what comes back, so it could watch the live view.
 // NOTE: any future session cookies should use SameSite=Lax/Strict.
 func csrfOK(r *http.Request) bool {
 	switch r.Method {
 	case "GET", "HEAD", "OPTIONS":
-		return true
+		if r.Header.Get("Upgrade") == "" {
+			return true
+		}
 	}
 	if site := strings.ToLower(r.Header.Get("Sec-Fetch-Site")); site != "" {
 		return site == "same-origin" || site == "none"
 	}
 	if origin := r.Header.Get("Origin"); origin != "" {
 		if u, err := url.Parse(origin); err == nil && u.Host != "" {
-			return strings.EqualFold(u.Host, r.Host)
+			// A proxy may drop the port ("Host $host" in nginx).
+			return strings.EqualFold(u.Host, r.Host) || strings.EqualFold(u.Hostname(), r.Host)
 		}
 		return false
 	}
@@ -463,13 +496,11 @@ func handle(app *App, w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var arr []string
-		var ptz = 0
 		for i := range app.cfg.Cameras {
 			var cam = app.cfg.Cameras[i]
+			var ptz = 0
 			if cam.Ptz != "off" {
 				ptz = 1
-			} else {
-				ptz = 0
 			}
 			arr = append(arr, jsonCamString(&cam, fmt.Sprintf("cam%d", i), ptz))
 		}
@@ -491,6 +522,10 @@ func handle(app *App, w http.ResponseWriter, r *http.Request) {
 	}
 	if path == "/api/detections" {
 		handleDetections(app, w, r)
+		return
+	}
+	if id, ok := strings.CutPrefix(path, "/api/detections/"); ok && id != "" && !strings.Contains(id, "/") {
+		handleDetection(app, w, r, id)
 		return
 	}
 	if path == "/api/onvif_events" {
@@ -754,10 +789,7 @@ func handleCameraSnapshot(app *App, w http.ResponseWriter, r *http.Request, path
 		writeJSON(w, 500, "{\"error\":\"db\"}")
 		return
 	}
-	if s3UploadEnabled() {
-		// Best-effort immediate upload; failures stay pending for /api/s3/retry.
-		s3RetryOne(app, &d)
-	}
+	s3UploadNew(app, d)
 	// Vision: same async YOLO analysis as event snapshots (index 0 = primary).
 	// No-op when vision is disabled; degraded-silent on API failure.
 	queueVisionForDetection(app, d.id, dest)
@@ -980,9 +1012,7 @@ func runLegacyManualRecord(app *App, job *manualJob, cam *CameraCfg, camID strin
 		fail("db")
 		return
 	}
-	if s3UploadEnabled() {
-		s3RetryOne(app, &d)
-	}
+	s3UploadNew(app, d)
 	var mev2 = OnvifEvent{id: newID(), cameraID: camID, camName: cam.Name, detType: "manual-video", createdAt: nowMs, detectionID: d.id}
 	if err := dbInsertOnvifEvent(app.db, &mev2); err != nil {
 		logIt(LWARN, "db event insert failed", map[string]string{"error": err.Error()})
@@ -1187,9 +1217,7 @@ func stopManualRecord(ctx context.Context, app *App, camID string) (string, erro
 		logIt(LERR, "db insert failed", map[string]string{"error": err.Error()})
 		return "", err
 	}
-	if s3UploadEnabled() {
-		s3RetryOne(app, &d)
-	}
+	s3UploadNew(app, d)
 	var mev3 = OnvifEvent{id: newID(), cameraID: camID, camName: camName, detType: "manual-video", createdAt: nowMs, detectionID: d.id}
 	if err := dbInsertOnvifEvent(app.db, &mev3); err != nil {
 		logIt(LWARN, "db event insert failed", map[string]string{"error": err.Error()})
@@ -1310,7 +1338,7 @@ func manualRecordOnce(ctx context.Context, src, outTs string, wp **tsSegmentWrit
 		if !ok {
 			return
 		}
-		au, derr := rtpDec.Decode(pkt)
+		au, _, derr := rtpDec.Decode2(pkt)
 		if derr != nil {
 			return
 		}
@@ -1569,6 +1597,27 @@ func handleDetections(app *App, w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, "["+strings.Join(arr, ",")+"]")
 }
 
+// handleDetection returns one recording, whatever its age (the listing is
+// paginated).
+//
+//	GET /api/detections/{id}
+func handleDetection(app *App, w http.ResponseWriter, r *http.Request, id string) {
+	if r.Method != "GET" {
+		methodNotAllowed(w)
+		return
+	}
+	d, err := getDetection(app.db, id)
+	if err != nil {
+		writeJSON(w, 500, "{\"error\":"+jsonString(err.Error())+"}")
+		return
+	}
+	if d == nil {
+		writeJSON(w, 404, "{\"error\":\"not found\"}")
+		return
+	}
+	writeJSON(w, 200, detJSON(d))
+}
+
 func handleOnvifEvents(app *App, w http.ResponseWriter, r *http.Request) {
 	if r.Method == "DELETE" {
 		// ?detection_id= deletes one group (all raw events of a recording);
@@ -1689,62 +1738,65 @@ func handleDetectionDelete(app *App, w http.ResponseWriter, r *http.Request, pat
 		return
 	}
 	if len(seg) == 3 {
-		// Uncapped: the JSON listing is paginated, so delete-all reads the
-		// whole table directly — otherwise old rows, files and S3 objects
-		// would be left behind while the UI looked empty.
-		var dlist, err = listAllDetections(app.db)
+		n, kept, err := deleteUnlockedDetections(app)
 		if err != nil {
 			writeJSON(w, 500, "{\"error\":"+jsonString(err.Error())+"}")
 			return
 		}
-		var dberr error
-		if tx, terr := app.db.db.Begin(); terr == nil {
-			var e1, e2, ec error
-			_, e1 = tx.Exec("DELETE FROM detections")
-			_, e2 = tx.Exec("DELETE FROM vision_results")
-			if e2 == nil {
-				_, e2 = tx.Exec("DELETE FROM vision_overrides")
-			}
-			if e1 == nil && e2 == nil {
-				ec = tx.Commit()
-			} else {
-				_ = tx.Rollback()
-			}
-			if e1 != nil {
-				dberr = e1
-			} else if e2 != nil {
-				dberr = e2
-			} else {
-				dberr = ec
-			}
-		} else {
-			dberr = terr
-			if _, e := app.db.db.Exec("DELETE FROM detections"); e != nil {
-				dberr = e
-			} else if _, e := app.db.db.Exec("DELETE FROM vision_results"); e != nil {
-				dberr = e
-			} else if _, e := app.db.db.Exec("DELETE FROM vision_overrides"); e != nil {
-				dberr = e
-			} else {
-				dberr = nil
-			}
-		}
-		if dberr != nil {
-			writeJSON(w, 500, "{\"error\":"+jsonString(dberr.Error())+"}")
-			return
-		}
-		var n = 0
-		for i := range dlist {
-			deleteDetectionFiles(app, &dlist[i])
-			n++
-		}
-		clearAllActiveRecs()
-		pruneEmptyDirs(app.cfg.Server.DataDir + "/detections")
-		pruneEmptyDirs(app.cfg.Server.DataDir + "/manual")
-		writeJSON(w, 200, "{\"ok\":true,\"removed\":"+fmt.Sprintf("%d", n)+"}")
+		writeJSON(w, 200, fmt.Sprintf(`{"ok":true,"removed":%d,"kept_locked":%d}`, n, kept))
 		return
 	}
 	writeJSON(w, 400, "{\"error\":\"bad path\"}")
+}
+
+// deleteUnlockedDetections removes every recording that is not locked (rows,
+// files, S3 objects) and reports how many were removed and kept.
+func deleteUnlockedDetections(app *App) (removed int, kept int, err error) {
+	// Uncapped, unlike the paginated listing: old rows and their files must not
+	// be left behind while the UI looks empty.
+	dlist, err := listAllDetections(app.db)
+	if err != nil {
+		return 0, 0, err
+	}
+	tx, err := app.db.db.Begin()
+	if err != nil {
+		return 0, 0, err
+	}
+	for _, q := range []string{
+		"DELETE FROM detections WHERE COALESCE(locked,0)=0",
+		"DELETE FROM vision_results WHERE detection_id NOT IN (SELECT id FROM detections)",
+		"DELETE FROM vision_overrides WHERE detection_id NOT IN (SELECT id FROM detections)",
+	} {
+		if _, err := tx.Exec(q); err != nil {
+			_ = tx.Rollback()
+			return 0, 0, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, 0, err
+	}
+	// Read back what is left rather than trusting dlist: a recording locked in
+	// the meantime kept its row and must keep its files.
+	left, err := listAllDetections(app.db)
+	if err != nil {
+		return 0, 0, err
+	}
+	var keep = map[string]bool{}
+	for i := range left {
+		keep[left[i].id] = true
+	}
+	for i := range dlist {
+		if keep[dlist[i].id] {
+			kept++
+			continue
+		}
+		deleteDetectionFiles(app, &dlist[i])
+		removed++
+	}
+	clearAllActiveRecs()
+	pruneEmptyDirs(app.cfg.Server.DataDir + "/detections")
+	pruneEmptyDirs(app.cfg.Server.DataDir + "/manual")
+	return removed, kept, nil
 }
 
 // handleDetectionLock toggles the locked flag for a recording.
@@ -1808,9 +1860,10 @@ func handleDetectionLock(app *App, w http.ResponseWriter, r *http.Request, path 
 	bv, ok := parseMqttBool(lockedStr)
 	if !ok {
 		// also accept "1"/"0" already handled, fallback to lockedbool
-		if lockedStr == "1" {
+		switch lockedStr {
+		case "1":
 			bv, ok = true, true
-		} else if lockedStr == "0" {
+		case "0":
 			bv, ok = false, true
 		}
 	}
@@ -2185,7 +2238,7 @@ func s3RetryLoop(app *App) {
 		if derr != nil || d == nil {
 			continue
 		}
-		if d.endedAt > cutoff {
+		if d.endedAt > cutoff || s3IsUploading(id) {
 			continue // clip may still be assembling; next retry will catch it
 		}
 		if s3RetryOne(app, d) {
@@ -2200,11 +2253,46 @@ func s3RetryLoop(app *App) {
 	logIt(LINFO, "s3 retry complete", map[string]string{"uploaded": strconv.Itoa(done), "failed": strconv.Itoa(failed)})
 }
 
+// s3UploadNew uploads the files of a row just inserted, in the background: a
+// long recording takes minutes and must not hold the request that made it. What
+// fails or is cut by a shutdown stays pending for the hourly retry.
+func s3UploadNew(app *App, d Detection) {
+	if !s3UploadEnabled() {
+		return
+	}
+	go func() {
+		if !s3RetryOne(app, &d) {
+			logIt(LWARN, "s3 upload pending", map[string]string{"id": d.id})
+		}
+	}()
+}
+
+// s3Uploading counts the uploads in progress per row, so that the hourly retry
+// does not send a big clip a second time.
+var s3UploadingMtx sync.Mutex
+var s3Uploading = map[string]int{}
+
+func s3UploadingAdd(id string, n int) {
+	s3UploadingMtx.Lock()
+	defer s3UploadingMtx.Unlock()
+	if s3Uploading[id] += n; s3Uploading[id] <= 0 {
+		delete(s3Uploading, id)
+	}
+}
+
+func s3IsUploading(id string) bool {
+	s3UploadingMtx.Lock()
+	defer s3UploadingMtx.Unlock()
+	return s3Uploading[id] > 0
+}
+
 // s3RetryOne uploads one detection's snapshot (+extras) and clip when present.
 // Returns true when everything present uploaded and the row was marked uploaded.
 // Small files (snapshots) upload concurrently via s3PutFiles; the clip streams
 // separately since it can be hundreds of MB.
 func s3RetryOne(app *App, d *Detection) bool {
+	s3UploadingAdd(d.id, 1)
+	defer s3UploadingAdd(d.id, -1)
 	var fail = func() bool {
 		if err := dbResetUploaded(app.db, d.id); err != nil {
 			logIt(LWARN, "s3 reset-uploaded failed", map[string]string{"id": d.id, "error": err.Error()})
@@ -2237,10 +2325,16 @@ func s3RetryOne(app *App, d *Detection) bool {
 	if d.clipPath != "" {
 		if _, serr := os.Stat(d.clipPath); serr == nil {
 			if err := s3PutFile(app, s3KeyForPath(d.clipPath), d.clipPath, clipContentType(d.clipPath)); err != nil {
+				logIt(LWARN, "s3 upload failed", map[string]string{"id": d.id, "path": d.clipPath, "error": err.Error()})
 				return fail()
 			}
 		}
 		// clip path recorded but file gone (pruned): treat remaining files as complete
+	}
+	// Deleted meanwhile: its S3 objects were removed before they were all sent.
+	if cur, err := getDetection(app.db, d.id); err == nil && cur == nil {
+		deleteS3Files(app, append([]string{d.snapshotPath, d.clipPath}, strings.Split(d.extraSnap, ",")...))
+		return true
 	}
 	// A successful upload that fails to mark the row must stay pending (and
 	// count as failed): otherwise the retry log over-reports success.
@@ -2499,9 +2593,7 @@ func walkMediaStats(root string) (bytes int64, jpgs int64, mp4s int64) {
 			if sz > 0 {
 				mp4s++
 			}
-		} else if strings.HasSuffix(lower, ".ts") {
-			// in-progress manual recording; count bytes but not as video
-		}
+		} // .ts: manual recording in progress, bytes counted but not as a video
 		return nil
 	})
 	return bytes, jpgs, mp4s
@@ -2666,6 +2758,7 @@ func handleSystemStatus(app *App, w http.ResponseWriter, r *http.Request) {
 		"," + kv("detection_source", app.cfg.Detection.Source) +
 		`,"retention_days":` + strconv.Itoa(app.cfg.Server.RetentionDays) +
 		"," + kv("webhook", app.cfg.Server.OnvifNotifyURL) +
+		"," + kv("version", version) +
 		`,"uptime":` + strconv.FormatInt(now.Unix()-app.boot, 10) +
 		`,"time":` + strconv.FormatInt(now.Unix(), 10) +
 		"}"

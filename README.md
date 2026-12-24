@@ -479,15 +479,16 @@ URLs are in the image under `/usr/lib/taponvr/licenses/`.
 | Endpoint | Description |
 |----------|-------------|
 | `GET /api/detections?camera=&type=` | Detection timeline (`&label=person&has_vision=1` filters YOLO results); `type` matches any merged tag, and each row carries `type` (primary), `types` (all merged tags), `source` (onvif/rtsp/manual/test, merged when both paths contributed) and `bbox` (RTSP SEI boxes, `null` when none) |
+| `GET /api/detections/{id}` | One detection, same fields as a row of the list; 404 once it is deleted |
 | `GET /api/detections/{id}/snapshot` | Snapshot JPEG |
 | `GET /api/detections/{id}/snapshot?boxes=1` | Snapshot JPEG with boxes burned in (its own YOLO result, else the camera's RTSP SEI boxes; serve-time only, stored file untouched; plain JPEG when neither applies) |
 | `GET /api/detections/{id}/clip` | Clip MP4 |
 | `GET /api/detections/{id}/clip?download=1` (also `snapshot`, `snapshot/{n}`) | Same file as an attachment (browser download) |
 | `GET /api/detections/{id}/download` | Zip of every media file of the detection (snapshots, clip) plus `detection.json` |
 | `GET /api/detections/{id}/timeline` | Timeline data for the detail modal (start/end, raw events, YOLO results, clip/S3 status) |
-| `POST /api/detections/{id}/lock` | Lock/unlock a recording (`{"locked":true}`); locked recordings are excluded from automatic pruning |
+| `POST /api/detections/{id}/lock` | Lock/unlock a recording (`{"locked":true}`); locked recordings are excluded from automatic pruning and from "Delete all" |
 | `DELETE /api/detections/{id}` | Delete a detection (snapshot + clip + extras) |
-| `DELETE /api/detections` | Delete all detections, uncapped (snapshot + clip + extras, local + S3, empty dirs pruned) |
+| `DELETE /api/detections` | Delete all detections except the locked ones, uncapped (snapshot + clip + extras, local + S3, empty dirs pruned); returns `removed` and `kept_locked` |
 | `GET /api/onvif_events` | Raw ONVIF/RTSP event list (each row may carry `bbox`) |
 | `DELETE /api/onvif_events/{id}` | Delete one raw event (recording untouched) |
 | `DELETE /api/onvif_events?detection_id=` | Delete all raw events of one group |
@@ -516,7 +517,7 @@ URLs are in the image under `/usr/lib/taponvr/licenses/`.
 | Endpoint | Description |
 |----------|-------------|
 | `GET /api/status` | Uptime / health |
-| `GET /api/system/status` | Status tab payload: streams (+RTSP probe), RAM, S3/push/MQTT/detection/recording/snapshot flags, `detection_source`, event/disk/screenshot/video stats, per-camera rows (source, RTSP box counters) |
+| `GET /api/system/status` | Status tab payload: `version`, streams (+RTSP probe), RAM, S3/push/MQTT/detection/recording/snapshot flags, `detection_source`, event/disk/screenshot/video stats, per-camera rows (source, RTSP box counters) |
 | `GET/POST /api/detection/state?enabled=` | Detection master switch |
 | `GET/POST /api/recording/state?enabled=` | Clip recording switch |
 | `GET/POST /api/snapshots/state?enabled=` | Snapshot switch |
@@ -529,6 +530,11 @@ URLs are in the image under `/usr/lib/taponvr/licenses/`.
 Basic Auth is required on all API and web routes, unless
 `server.auth.disabled: true` explicitly allows an open UI — see
 `config.example.yaml`.
+
+After 10 different wrong passwords in a minute, an address gets `429` for the
+rest of that minute, even with the right password. Repeating the same wrong
+password counts once, so a tab left open with an old one locks nobody out. The
+address is the one that connects: behind a reverse proxy, all users share it.
 
 ## Reverse proxy
 
@@ -578,7 +584,9 @@ data/
 ```
 
 S3 keys mirror the local layout under `storage.s3.prefix`. All snapshots (primary +
-extras) and the clip for a detection are uploaded.
+extras) and the clip for a detection are uploaded, in the background. An upload may
+take as long as it needs; it is given up after 5 minutes without progress, and
+retried within the hour.
 
 `storage.s3.storage_class` sets the storage class of every upload. It is empty by
 default, which means the server's own default (`STANDARD` on AWS). On AWS,
@@ -622,6 +630,8 @@ refuses. AWS users who relied on it must now set `storage_class: ONEZONE_IA`.
 - **Downloads:** the detail modal offers ⬇ buttons for the clip, each
   snapshot and a zip of everything; the recordings table and grid have a ⬇
   (zip) action per detection.
+- **Recordings list:** 500 per page, newest first. "Delete all" ignores the filters
+  and keeps the locked recordings.
 - **LLM description:** when `llm` is enabled, the detail modal shows the
   model's summary (🤖 badge in the list) and an Analyze / Re-analyze button
   with a source selector (snapshots, video keyframes or both).
@@ -643,6 +653,13 @@ For RTSP detection, watch the startup log for `rtsp detection reader started` /
 `rtsp detection connected`, and the Status tab for the per-camera source and RTSP
 box counters. `go test ./src -count=1` runs the SEI parser / state-machine unit
 tests (synthetic metadata, no camera needed).
+
+`.github/workflows/tests.yml` runs these tests on every pull request, and before
+any image is published. It also compresses a clip with the real encoder, inside
+the `-gpu` image.
+
+`taponvr --version` prints the version of the running image: the tag, or the branch
+and commit (`main-1a2b3c4`). The startup log and the Status tab show it too.
 
 The YOLO-assisted best-frame selection has an optional live test (skipped by
 default) that can be run against a vision sidecar with two sample images:
@@ -672,12 +689,14 @@ What it covers:
   `# syntax=docker/dockerfile:1.x` directive (resolved via Docker Hub; highest
   stable tag wins). `gcr.io/distroless/static:nonroot` is a floating tag, so it
   is pull-validated rather than bumped.
-- **GitHub Actions pins** in `.github/workflows/docker-publish.yml`
-  (major-tracked `vN` tags, resolved via the GitHub API).
+- **GitHub Actions pins** in `.github/workflows/` (major-tracked `vN` tags, resolved via the GitHub API).
 - **go2rtc** is pinned via `ARG GO2RTC_VERSION` in the Dockerfile — the script
   checks that the pinned release's download URL still resolves. It does **not**
   auto-bump the pin: re-pinning to a new release also means re-checking the
   `GO2RTC_SHA256` integrity pin if one is set.
+- **Encoder sources** (ffmpeg and x264, in the `-gpu` image) are pinned with their
+  checksums in `scripts/build-encoder.sh`. The script reports newer versions and
+  does **not** apply them: try the image on a real GPU first.
 - **docker-compose.yml images** (`eclipse-mosquitto:2`, `minio/minio:latest`)
   already track upstream; the script just reports them. The web UI
   (`webui/dist/`) is hand-maintained vanilla JS with no package-manager

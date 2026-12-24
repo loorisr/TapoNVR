@@ -278,9 +278,8 @@ func mqttPublishEvent(camID string, camName string, dtype string, detectionID st
 func mqttDetectionPayload(d *Detection) string {
 	var base = mqttBaseURL()
 	var rel = detJSON(d)
-	var visionExtra = ""
 	if d != nil {
-		visionExtra = `,"vision_count":` + strconv.Itoa(d.visionCount) +
+		var visionExtra = `,"vision_count":` + strconv.Itoa(d.visionCount) +
 			`,"vision_top":` + jsonString(d.visionTop) +
 			`,"vision_error":` + jsonString(d.visionError) +
 			`,"llm_summary":` + jsonString(d.llmSummary)

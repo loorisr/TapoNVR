@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -87,6 +88,23 @@ func s3PutFile(app *App, key string, path string, contentType string) error {
 	return s3PutObject(app, key, f, st.Size(), contentType)
 }
 
+// s3StallTimeout aborts an upload that has not sent a byte for that long. There
+// is no limit on the total time: a long recording over a slow link takes what it
+// takes, and a fixed limit would send it again and again for nothing. Generous,
+// because the last megabytes sit in network buffers after the file is read. Var
+// so tests can shorten it.
+var s3StallTimeout = 5 * time.Minute
+
+var errS3Stalled = errors.New("s3 upload stalled")
+
+// s3Progress is told of every read of the file being uploaded.
+type s3Progress struct{ stall *time.Timer }
+
+func (p s3Progress) Read(b []byte) (int, error) {
+	p.stall.Reset(s3StallTimeout)
+	return len(b), nil
+}
+
 // s3PutObject is the shared upload path for the blob and streaming cases.
 func s3PutObject(app *App, key string, r io.Reader, size int64, contentType string) error {
 	var sc = app.cfg.Storage.S3
@@ -107,14 +125,20 @@ func s3PutObject(app *App, key string, r io.Reader, size int64, contentType stri
 	if sc.Prefix != "" {
 		fullKey = strings.Trim(sc.Prefix, "/") + "/" + strings.TrimLeft(key, "/")
 	}
-	// Bounded: a hung S3 must not pin the assembleClip/retry worker forever.
-	putCtx, putCancel := context.WithTimeout(context.Background(), 5*time.Minute)
-	defer putCancel()
+	// A hung S3 must not pin the assembleClip/retry worker forever.
+	putCtx, putCancel := context.WithCancelCause(context.Background())
+	defer putCancel(nil)
+	var stall = time.AfterFunc(s3StallTimeout, func() { putCancel(errS3Stalled) })
+	defer stall.Stop()
 	_, err = client.PutObject(putCtx, sc.Bucket, fullKey, r, size, minio.PutObjectOptions{
 		ContentType:  contentType,
 		StorageClass: sc.StorageClass, // "" = the server's default
+		Progress:     s3Progress{stall},
 	})
 	if err != nil {
+		if errors.Is(context.Cause(putCtx), errS3Stalled) {
+			return fmt.Errorf("%w: nothing sent for %s", errS3Stalled, s3StallTimeout)
+		}
 		if minio.ToErrorResponse(err).Code == "InvalidStorageClass" {
 			return fmt.Errorf("%w (storage.s3.storage_class %q is not supported by this server: remove it or use STANDARD)", err, sc.StorageClass)
 		}

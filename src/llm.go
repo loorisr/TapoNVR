@@ -256,17 +256,6 @@ func llmIsPending(id string) bool {
 	return w
 }
 
-// llmStats reports (queued, tracked-but-not-ready, dropped) for the status API.
-func llmStats() (queued int, waiting int, dropped int64) {
-	llmQueuedMtx.Lock()
-	queued = len(llmQueued)
-	llmQueuedMtx.Unlock()
-	llmPendMtx.Lock()
-	waiting = len(llmPend)
-	llmPendMtx.Unlock()
-	return queued, waiting, atomic.LoadInt64(&llmDropped)
-}
-
 // llmBackoff pauses automatic analyses after repeated failures (API down,
 // bad key): 30s, 1m, 2m ... capped at 15m. Manual requests bypass it.
 var llmBackoffMtx sync.Mutex
@@ -665,15 +654,4 @@ func llmJSON(d *Detection) string {
 		`"at":` + strconv.FormatInt(d.llmAt, 10) + "," +
 		`"ms":` + strconv.FormatFloat(d.llmMs, 'f', 0, 64) + "," +
 		`"images":` + strconv.Itoa(d.llmImages) + "}"
-}
-
-// llmStatusJSON describes the LLM integration for /api/system/status (the
-// API key is never exposed).
-func llmStatusJSON(app *App) string {
-	var c = app.cfg.LLM
-	q, w, dropped := llmStats()
-	return `"llm":{` + kvRaw("enabled", boolJSON(llmEnabled())) + "," +
-		kv("model", c.Model) + "," + kv("source", c.Source) + "," + kvRaw("auto", boolJSON(c.Auto)) + "," +
-		`"queued":` + strconv.Itoa(q) + `,"waiting":` + strconv.Itoa(w) + `,"dropped":` + strconv.FormatInt(dropped, 10) + "," +
-		kvRaw("backoff", boolJSON(llmBackoffActive())) + "}"
 }

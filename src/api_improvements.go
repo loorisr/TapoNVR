@@ -231,9 +231,7 @@ func handleCameraDetection(app *App, w http.ResponseWriter, r *http.Request, pat
 	if newSource != nil {
 		dbSource = *newSource
 	}
-	if err := dbSaveCameraOverride(app.db, camID, dbSource, dbDebounce, dbHold); err != nil {
-		logIt(LWARN, "camera detection persist failed", map[string]string{"camera": cam.Name, "error": err.Error()})
-	} else if err := dbSetCameraOverrideBaseline(app.db, camID, camYAMLBaselineFor(camID)); err != nil {
+	if err := dbSaveCameraOverride(app.db, camID, dbSource, dbDebounce, dbHold, camYAMLBaselineFor(camID)); err != nil {
 		logIt(LWARN, "camera detection persist failed", map[string]string{"camera": cam.Name, "error": err.Error()})
 	}
 	logIt(LINFO, "camera detection tuning updated", map[string]string{"camera": cam.Name, "id": camID})

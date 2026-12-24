@@ -88,7 +88,7 @@ func TestVisionBackoffGrowsAndResets(t *testing.T) {
 		t.Fatal("backoff not active after a failure")
 	}
 	visionBackoffMtx.Lock()
-	var first = visionFailUntil.Sub(time.Now())
+	var first = time.Until(visionFailUntil)
 	var streak1 = visionFailStreak
 	visionBackoffMtx.Unlock()
 	if streak1 != 1 || first < 10*time.Second {
@@ -96,7 +96,7 @@ func TestVisionBackoffGrowsAndResets(t *testing.T) {
 	}
 	visionNoteFailure()
 	visionBackoffMtx.Lock()
-	var second = visionFailUntil.Sub(time.Now())
+	var second = time.Until(visionFailUntil)
 	var streak2 = visionFailStreak
 	visionBackoffMtx.Unlock()
 	if streak2 != 2 || second <= first {
