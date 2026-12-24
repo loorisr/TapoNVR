@@ -203,11 +203,13 @@ func run(args []string) int {
 	snapshotWarmupStart(&app)
 	detectionRTSPStart(&app)
 	initMqtt(&app)
+	stopCompression := startCompression(&app)
 	var serr = serve(&app, ctx)
 	// Graceful teardown: finalize manual recordings (flush + DB row), wait for
 	// in-flight clip assemblies, then stop go2rtc and close SQLite.
 	stopAllManualRecords(&app, 8*time.Second)
 	waitClipJobs(8 * time.Second)
+	stopCompression()
 	stopMqtt()
 	// Stop persistence before closing: an MQTT/UI caller racing shutdown must
 	// not write to a closing SQLite handle.

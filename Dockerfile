@@ -1,4 +1,8 @@
 # syntax=docker/dockerfile:1.29
+# Two images come out of this file:
+#   standard (default)          no encoder, every architecture
+#   --target gpu, amd64 only    standard + clip encoder and Intel GPU driver
+#
 # Builder runs on the build host's native arch and cross-compiles (pure Go, no
 # CGO): multi-arch images need no QEMU emulation for the slow compile step.
 FROM --platform=$BUILDPLATFORM golang:1-alpine AS builder
@@ -70,12 +74,25 @@ RUN apk add --no-cache curl file \
     && chmod +x /out-go2rtc \
     && file /out-go2rtc | grep -q "ELF"
 
+# ---------- clip encoder (record.compression), gpu image only ----------
+# Minimal ffmpeg (x264 + Intel VAAPI) built from pinned sources, plus the Intel
+# media driver. BuildKit skips this stage when building the standard image.
+FROM --platform=linux/amd64 debian:trixie-slim AS encoder
+ARG TARGETARCH
+RUN [ "${TARGETARCH:-amd64}" = amd64 ] || { echo "the gpu image is amd64 only" >&2; exit 1; }
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends build-essential ca-certificates curl nasm pkg-config xz-utils libva-dev libdrm-dev intel-media-va-driver \
+    && rm -rf /var/lib/apt/lists/*
+COPY scripts/build-encoder.sh /build-encoder.sh
+RUN /build-encoder.sh /out
+
 # ---------- runtime ----------
 # distroless/static:nonroot ships ca-certificates + tzdata + a nonroot user
 # (65532:65532) with no shell or package manager. Both binaries are static,
-# so nothing else is needed at runtime.
-# no ffmpeg: snapshots via ONVIF HTTP (primary) + pure-Go gortsplib+hi264 (IDR-only fallback), recording is Go-native (gortsplib+mpegts/pmp4)
-FROM gcr.io/distroless/static:nonroot
+# so nothing else is needed at runtime (the gpu image's encoder brings its own
+# libraries).
+# no ffmpeg on the live path: snapshots via ONVIF HTTP (primary) + pure-Go gortsplib+hi264 (IDR-only fallback), recording is Go-native (gortsplib+mpegts/pmp4)
+FROM gcr.io/distroless/static:nonroot AS base
 
 # go2rtc binary from fetch stage (matches stream.go2rtc_path default /usr/bin/go2rtc)
 COPY --from=go2rtc-fetch /out-go2rtc /usr/bin/go2rtc
@@ -122,3 +139,10 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
     CMD ["/usr/local/bin/taponvr", "--healthcheck", "--config", "/app/config.yaml"]
 
 ENTRYPOINT ["/usr/local/bin/taponvr", "--config", "/app/config.yaml"]
+
+# ---------- gpu image: --target gpu ----------
+FROM base AS gpu
+COPY --from=encoder /out/ /
+
+# ---------- standard image (last stage = default target) ----------
+FROM base AS standard
