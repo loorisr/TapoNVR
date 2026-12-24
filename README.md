@@ -438,7 +438,9 @@ picture. Otherwise, or when it would save less than 10 %, the original is kept.
 **Lock a recording to keep it untouched.** With S3 upload on, a clip is
 compressed only after its upload, so the bucket keeps the original. Clips
 recorded before the option was enabled are compressed too. The Status tab shows
-the number of clips done and the space saved.
+the number of clips done and the space saved, or `NO ENCODER` when the encoder
+cannot run (standard image). A clip that fails three times is left alone until the
+next restart, which gives it one more try; a full disk does not count as a failure.
 
 **Intel GPU (Quick Sync).** On an Intel GPU with low-power H.264 encoding (N100
 and other recent chips; Alder Lake-N needs Linux 6.2+ on the host), give the

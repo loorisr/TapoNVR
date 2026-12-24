@@ -53,13 +53,20 @@ const (
 
 var errNoGain = errors.New("no worthwhile gain")
 
+// Not the clip's fault, so not counted as failed attempts: the clip is simply
+// tried again on a later pass.
+var (
+	errDiskSpace   = errors.New("not enough free disk space")
+	errClipChanged = errors.New("recording locked, deleted or changed meanwhile")
+)
+
 // compressState is what the status API reports.
 var compressState struct {
 	sync.Mutex
-	available bool
-	running   string // detection being compressed
-	encoder   string // "vaapi" or "cpu": what produced the last clip
-	hwFails   int    // consecutive GPU failures
+	problem string // why the encoder cannot run ("" = it can)
+	running string // detection being compressed
+	encoder string // "vaapi" or "cpu": what produced the last clip
+	hwFails int    // consecutive GPU failures
 }
 
 // startCompression runs the background worker and returns a function that
@@ -70,29 +77,33 @@ func startCompression(app *App) (stop func()) {
 		return func() {}
 	}
 	cleanupCompressTemps(app)
+	// Clips given up on get one more chance per start: what made them fail may
+	// have been fixed since (disk, encoder, GPU, new version).
+	_, _ = app.db.db.Exec("UPDATE detections SET clip_comp=? WHERE clip_comp<=?", 1-compressMaxAttempts, -compressMaxAttempts)
 	ctx, cancel := context.WithCancel(context.Background())
 	var done = make(chan struct{})
 	go func() {
 		defer close(done)
 		var warned bool
-		// Leave the boot sequence (streams, prune) alone for a minute.
-		var wait = time.Minute
-		for {
+		// Check the encoder now (the Status tab shows the result), but leave
+		// the boot sequence (streams, prune) alone for a minute.
+		for first := true; ; first = false {
+			var err = checkEncoder(ctx, app.cfg.Record.Compression.EncoderPath)
+			if err != nil && !warned && ctx.Err() == nil {
+				logIt(LWARN, "clip compression is enabled but the encoder is not usable; clips are kept as they are", map[string]string{"encoder": app.cfg.Record.Compression.EncoderPath, "error": err.Error(), "hint": "use the -gpu Docker image, or set record.compression.encoder_path"})
+			}
+			warned = err != nil
+			var wait = compressEvery
+			if first {
+				wait = time.Minute
+			} else if err == nil {
+				compressPass(ctx, app)
+			}
 			select {
 			case <-ctx.Done():
 				return
 			case <-time.After(wait):
 			}
-			wait = compressEvery
-			if err := checkEncoder(app.cfg.Record.Compression.EncoderPath); err != nil {
-				if !warned {
-					warned = true
-					logIt(LWARN, "clip compression is enabled but the encoder is not usable; clips are kept as they are", map[string]string{"encoder": app.cfg.Record.Compression.EncoderPath, "error": err.Error(), "hint": "use the -gpu Docker image, or set record.compression.encoder_path"})
-				}
-				continue
-			}
-			warned = false
-			compressPass(ctx, app)
 		}
 	}()
 	return func() {
@@ -105,19 +116,48 @@ func startCompression(app *App) (stop func()) {
 	}
 }
 
-// checkEncoder verifies that the encoder is an executable file.
-func checkEncoder(path string) error {
-	_, err := exec.LookPath(path)
+// checkEncoder verifies that the encoder starts: it can be missing (standard
+// image), built for another CPU or lack a library. Without this check, every
+// clip would be counted as failed.
+func checkEncoder(ctx context.Context, path string) error {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	var cmd = exec.CommandContext(ctx, path, "-version")
+	cmd.Env = encoderEnv()
+	cmd.WaitDelay = 5 * time.Second
+	out, err := cmd.CombinedOutput()
+	var problem string
+	if err != nil {
+		problem = strings.TrimSpace(err.Error() + " " + truncateForLog(string(out), 300))
+		err = errors.New(problem)
+	}
 	compressState.Lock()
-	compressState.available = err == nil
+	compressState.problem = problem
 	compressState.Unlock()
 	return err
+}
+
+// encoderEnv passes only the libva settings (driver name/path overrides) on.
+func encoderEnv() []string {
+	var env = []string{}
+	for _, kv := range os.Environ() {
+		if strings.HasPrefix(kv, "LIBVA_") {
+			env = append(env, kv)
+		}
+	}
+	return env
 }
 
 // compressPass compresses every eligible clip, newest first (the newest ones
 // stay on disk the longest). A clip that fails is retried on a later pass.
 func compressPass(ctx context.Context, app *App) {
 	var tried = map[string]bool{}
+	var noSpace int
+	defer func() {
+		if noSpace > 0 {
+			logIt(LWARN, "clip compression postponed: not enough free disk space", map[string]string{"clips": strconv.Itoa(noSpace), "data_dir": app.cfg.Server.DataDir})
+		}
+	}()
 	for ctx.Err() == nil {
 		cands, err := listCompressCandidates(app, time.Now(), 50)
 		if err != nil {
@@ -137,7 +177,9 @@ func compressPass(ctx context.Context, app *App) {
 			compressState.Lock()
 			compressState.running = c.id
 			compressState.Unlock()
-			compressDetection(ctx, app, c.id, c.clip)
+			if err := compressDetection(ctx, app, c.id, c.clip); errors.Is(err, errDiskSpace) {
+				noSpace++ // keep going: a smaller clip may fit, and frees space
+			}
 			compressState.Lock()
 			compressState.running = ""
 			compressState.Unlock()
@@ -176,7 +218,7 @@ func listCompressCandidates(app *App, now time.Time, limit int) ([]compressCandi
 }
 
 // compressDetection compresses one clip and records the outcome.
-func compressDetection(ctx context.Context, app *App, id string, clip string) {
+func compressDetection(ctx context.Context, app *App, id string, clip string) error {
 	var fields = map[string]string{"id": id, "path": clip}
 	var t0 = time.Now()
 	before, after, err := compressClip(ctx, app, id, clip)
@@ -188,6 +230,10 @@ func compressDetection(ctx context.Context, app *App, id string, clip string) {
 		logIt(LINFO, "clip compressed", fields)
 	case ctx.Err() != nil:
 		// Shutting down: not a failure, the clip is retried after the restart.
+	case errors.Is(err, errDiskSpace):
+		// Reported once per pass by compressPass.
+	case errors.Is(err, errClipChanged):
+		logIt(LINFO, "clip compression dropped: "+err.Error(), fields)
 	case errors.Is(err, errNoGain):
 		_, _ = app.db.db.Exec("UPDATE detections SET clip_comp=? WHERE id=?", compSkipped, id)
 		logIt(LDEBUG, "clip compression skipped (no worthwhile gain)", fields)
@@ -196,6 +242,7 @@ func compressDetection(ctx context.Context, app *App, id string, clip string) {
 		fields["error"] = err.Error()
 		logIt(LWARN, "clip compression failed, original kept", fields)
 	}
+	return err
 }
 
 // compressClip re-encodes clip next to itself, checks the result and swaps it
@@ -210,7 +257,7 @@ func compressClip(ctx context.Context, app *App, id string, clip string) (before
 	}
 	before = st.Size()
 	if free, total := fsFreeTotal(filepath.Dir(clip)); total > 0 && free < before {
-		return before, 0, fmt.Errorf("not enough free disk space")
+		return before, 0, errDiskSpace
 	}
 	// Unreadable original: fail before spending minutes on encoding it.
 	if _, _, err := mp4VideoInfo(clip); err != nil {
@@ -241,7 +288,7 @@ func compressClip(ctx context.Context, app *App, id string, clip string) (before
 		return before, after, err
 	}
 	if n, _ := res.RowsAffected(); n != 1 {
-		return before, after, fmt.Errorf("recording locked, deleted or changed meanwhile")
+		return before, after, errClipChanged
 	}
 	if err := os.Rename(tmp, clip); err != nil {
 		_, _ = app.db.db.Exec("UPDATE detections SET clip_comp=0, clip_saved=0 WHERE id=?", id)
@@ -275,6 +322,9 @@ func encodeClip(ctx context.Context, c CompressionCfg, in, out string) error {
 		}
 		if ctx.Err() != nil {
 			return ctx.Err()
+		}
+		if errors.Is(err, errDiskSpace) {
+			return err // the GPU is not to blame and the CPU would do no better
 		}
 		compressState.Lock()
 		if err == nil {
@@ -346,13 +396,7 @@ func runEncoder(ctx context.Context, c CompressionCfg, hw bool, in, out string) 
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	var cmd = exec.CommandContext(ctx, c.EncoderPath, encoderArgs(c, hw, in, out)...)
-	// Inherit only the libva settings (driver name/path overrides).
-	cmd.Env = []string{}
-	for _, kv := range os.Environ() {
-		if strings.HasPrefix(kv, "LIBVA_") {
-			cmd.Env = append(cmd.Env, kv)
-		}
-	}
+	cmd.Env = encoderEnv()
 	var stderr bytes.Buffer
 	cmd.Stderr = &limitedWriter{buf: &stderr, max: 4096}
 	cmd.WaitDelay = 5 * time.Second
@@ -364,6 +408,9 @@ func runEncoder(ctx context.Context, c CompressionCfg, hw bool, in, out string) 
 	if err := cmd.Wait(); err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
+		}
+		if msg := strings.ToLower(stderr.String()); strings.Contains(msg, "no space left") || strings.Contains(msg, "quota exceeded") {
+			return errDiskSpace
 		}
 		return fmt.Errorf("encoder: %w: %s", err, truncateForLog(strings.TrimSpace(stderr.String()), 300))
 	}
@@ -510,7 +557,8 @@ func compressionJSON(app *App) string {
 	compressState.Lock()
 	defer compressState.Unlock()
 	return `"compression":{` + kvRaw("enabled", boolJSON(c.Enabled)) +
-		"," + kvRaw("available", boolJSON(compressState.available)) +
+		"," + kvRaw("available", boolJSON(c.Enabled && compressState.problem == "")) +
+		"," + kv("problem", compressState.problem) +
 		"," + kv("encoder", compressState.encoder) +
 		"," + kvRaw("running", boolJSON(compressState.running != "")) +
 		`,"done":` + strconv.FormatInt(done, 10) +

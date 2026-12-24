@@ -34,7 +34,7 @@ func compressFixture(t *testing.T) (app *App, clip string, script func(body stri
 	cfg.Record.Compression.EncoderPath = filepath.Join(dir, "encoder")
 	app = &App{cfg: &cfg, db: store}
 	compressState.Lock()
-	compressState.hwFails, compressState.encoder = 0, ""
+	compressState.hwFails, compressState.encoder, compressState.problem = 0, "", ""
 	compressState.Unlock()
 
 	small, _ := writeTestClip(t, dir, []uint8{40, 80, 120, 160, 200})
@@ -133,7 +133,7 @@ func TestCompressKeepsOriginal(t *testing.T) {
 		"not smaller":     {`cp "${out%.compress.tmp}" "$out"`, compSkipped},
 		"other footage":   {`cp "$small.other" "$out"`, -1},
 		"fewer frames":    {`cp "$small.short" "$out"`, -1},
-		"locked meantime": {`cp "$small" "$out"; touch "$small.lock"; while [ -e "$small.lock" ]; do sleep 0.02; done`, -1},
+		"locked meantime": {`cp "$small" "$out"; touch "$small.lock"; while [ -e "$small.lock" ]; do sleep 0.02; done`, 0},
 	} {
 		t.Run(name, func(t *testing.T) {
 			app, clip, script := compressFixture(t)
@@ -183,6 +183,71 @@ func TestCompressGivesUpAfterMaxAttempts(t *testing.T) {
 	}
 	if js := compressionJSON(app); !strings.Contains(js, `"failed":1`) {
 		t.Fatalf("status: %s", js)
+	}
+}
+
+// A full disk or a broken encoder says nothing about the clip: once fixed, the
+// clip must still be compressed, however long the problem lasted.
+func TestCompressSurvivesTemporaryProblems(t *testing.T) {
+	app, clip, script := compressFixture(t)
+	var before = mustSize(t, clip)
+	app.cfg.Record.Compression.VaapiDevice = clip // any existing file
+	script(`echo "av_interleaved_write_frame(): No space left on device" >&2; exit 1`)
+	for range compressMaxAttempts + 2 {
+		compressPass(context.Background(), app)
+	}
+	if s := clipComp(t, app); s != 0 {
+		t.Fatalf("full disk counted against the clip (state %d)", s)
+	}
+	if compressState.hwFails != 0 {
+		t.Fatal("full disk counted against the GPU")
+	}
+
+	// Given up on for good by an earlier run: one more try after a restart.
+	if _, err := app.db.db.Exec("UPDATE detections SET clip_comp=?", -compressMaxAttempts); err != nil {
+		t.Fatal(err)
+	}
+	startCompression(app)()
+	script(`cp "$small" "$out"`)
+	compressPass(context.Background(), app)
+	if mustSize(t, clip) >= before || clipComp(t, app) != compDone {
+		t.Fatalf("clip not compressed once the problem is fixed (state %d)", clipComp(t, app))
+	}
+}
+
+func TestCheckEncoder(t *testing.T) {
+	app, _, _ := compressFixture(t)
+	var enc = app.cfg.Record.Compression.EncoderPath
+	for name, tc := range map[string]struct {
+		script string
+		mode   os.FileMode
+		ok     bool
+	}{
+		"works":           {"#!/bin/sh\necho version 1", 0o755, true},
+		"missing library": {"#!/bin/sh\necho 'libx264.so: not found' >&2; exit 127", 0o755, false},
+		"not executable":  {"#!/bin/sh\n", 0o644, false},
+		"other CPU":       {"\x7fELF garbage", 0o755, false},
+		"missing":         {"", 0, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_ = os.Remove(enc)
+			if tc.mode != 0 {
+				if err := os.WriteFile(enc, []byte(tc.script), tc.mode); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var err = checkEncoder(context.Background(), enc)
+			if (err == nil) != tc.ok {
+				t.Fatalf("err = %v", err)
+			}
+			var js = compressionJSON(app)
+			if !strings.Contains(js, `"available":`+boolJSON(tc.ok)) || tc.ok != strings.Contains(js, `"problem":""`) {
+				t.Fatalf("status: %s", js)
+			}
+			if name == "missing library" && !strings.Contains(js, "libx264.so") {
+				t.Fatalf("cause not reported: %s", js)
+			}
+		})
 	}
 }
 
