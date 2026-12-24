@@ -844,7 +844,7 @@ func handleCameraRecord(app *App, w http.ResponseWriter, r *http.Request, path s
 			// If currently recording, stop first. stopManualRecord is atomic
 			// (it reports errNotRecording when there is nothing to stop), so
 			// there is no check-then-act window here.
-			if clip, serr := stopManualRecord(app, camID); serr == nil && clip != "" {
+			if clip, serr := stopManualRecord(context.Background(), app, camID); serr == nil && clip != "" {
 				writeJSON(w, 200, "{"+kvRaw("ok", "true")+","+kv("clip", clip)+",\"recording\":false}")
 				return
 			} else if serr != nil && !errors.Is(serr, errNotRecording) {
@@ -870,7 +870,7 @@ func handleCameraRecord(app *App, w http.ResponseWriter, r *http.Request, path s
 		return
 	}
 	// toggle mode: click to start, click again to stop
-	if clip, serr := stopManualRecord(app, camID); serr == nil {
+	if clip, serr := stopManualRecord(context.Background(), app, camID); serr == nil {
 		writeJSON(w, 200, "{"+kvRaw("ok", "true")+","+kv("clip", clip)+",\"recording\":false}")
 		return
 	} else if !errors.Is(serr, errNotRecording) {
@@ -1039,7 +1039,7 @@ func startManualRecord(app *App, camID, camName string) (string, error) {
 			cur, ok := manualRecMap[camID]
 			manualRecMtx.Unlock()
 			if ok && cur != nil && cur.id == id {
-				if clip, serr := stopManualRecord(app, camID); serr == nil {
+				if clip, serr := stopManualRecord(context.Background(), app, camID); serr == nil {
 					logIt(LINFO, "manual record auto-stopped at 30min cap", map[string]string{"camera": camName, "clip": clip})
 				}
 			}
@@ -1088,12 +1088,17 @@ func stopAllManualRecords(app *App, timeout time.Duration) {
 	if len(ids) == 0 {
 		return
 	}
+	// Converting a long recording to MP4 can outlast the shutdown: give up early
+	// enough to keep it as .ts, with its row, instead of losing it (unfinished
+	// files are removed at startup).
+	ctx, cancel := context.WithTimeout(context.Background(), timeout*3/4)
+	defer cancel()
 	var wg sync.WaitGroup
 	for _, id := range ids {
 		wg.Add(1)
 		go func(camID string) {
 			defer wg.Done()
-			if clip, err := stopManualRecord(app, camID); err == nil {
+			if clip, err := stopManualRecord(ctx, app, camID); err == nil {
 				logIt(LINFO, "manual record finalized on shutdown", map[string]string{"camera": camID, "clip": clip})
 			} else if !errors.Is(err, errNotRecording) {
 				logIt(LWARN, "manual record finalize failed on shutdown", map[string]string{"camera": camID, "error": err.Error()})
@@ -1109,7 +1114,9 @@ func stopAllManualRecords(app *App, timeout time.Duration) {
 	}
 }
 
-func stopManualRecord(app *App, camID string) (string, error) {
+// stopManualRecord ends a toggle recording and turns it into a detection. When
+// ctx expires, the recording is kept as captured (.ts) instead of being converted.
+func stopManualRecord(ctx context.Context, app *App, camID string) (string, error) {
 	manualRecMtx.Lock()
 	st, ok := manualRecMap[camID]
 	if !ok || st == nil {
@@ -1134,7 +1141,8 @@ func stopManualRecord(app *App, camID string) (string, error) {
 		return "", fmt.Errorf("no data recorded")
 	}
 	var finalDest = st.dest
-	if err := transmuxTsSegmentsToMp4([]string{st.tmp}, st.dest); err != nil {
+	if err := transmuxTsSegmentsToMp4(ctx, []string{st.tmp}, st.dest); err != nil {
+		logIt(LWARN, "manual record not converted to MP4, kept as .ts", map[string]string{"camera": camID, "error": err.Error()})
 		// Fallback: keep the raw TS under a .ts name (a TS renamed to .mp4
 		// is an invalid MP4 and would be advertised as video/mp4).
 		var tsDest = strings.TrimSuffix(st.dest, ".mp4") + ".ts"
@@ -1163,12 +1171,14 @@ func stopManualRecord(app *App, camID string) (string, error) {
 	// thumbnail (buffer → native → rtsp → http)
 	dir := app.cfg.Server.DataDir + "/manual/" + camID
 	tmpSnap := dir + "/" + friendlyTS(st.start) + "-" + st.id + "-manual-thumb.jpg"
-	if _, ok := grabSnapshotChain(app, camID, tmpSnap); ok {
-		d.snapshotPath = tmpSnap
-	} else {
-		_ = writeFileBestEffort(tmpSnap, snapshotJpg(), 0o640)
-		d.snapshotPath = tmpSnap
+	var grabbed bool
+	if ctx.Err() == nil { // no time left for the camera: use the placeholder
+		_, grabbed = grabSnapshotChain(app, camID, tmpSnap)
 	}
+	if !grabbed {
+		_ = writeFileBestEffort(tmpSnap, snapshotJpg(), 0o640)
+	}
+	d.snapshotPath = tmpSnap
 	d.sizeBytes = detectionSize(&d)
 	if s3UploadEnabled() {
 		d.s3Expected = 1

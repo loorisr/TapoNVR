@@ -7,7 +7,6 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"github.com/Eyevinn/hi264/pkg/decoder"
 	"github.com/bluenviron/gortsplib/v5"
@@ -1096,7 +1095,7 @@ func assembleClip(app *App, b *CameraBuffer, detID string, out string, eventT in
 	// Try to transmux TS segments to MP4 (browser playable), fallback to TS concat.
 	// The TS fallback keeps the real .ts extension so the file is served as
 	// video/mp2t instead of unreadable TS bytes in a .mp4.
-	if err := transmuxTsSegmentsToMp4(chosen, out); err != nil {
+	if err := transmuxTsSegmentsToMp4(context.Background(), chosen, out); err != nil {
 		var tsOut = out
 		if i := strings.LastIndex(out, "."); i >= 0 {
 			tsOut = out[:i] + ".ts"
@@ -1203,22 +1202,86 @@ func writePresentationAtomic(pres *pmp4.Presentation, out string) error {
 	return nil
 }
 
+// transmuxRAMCap bounds the footage one transmux keeps in RAM. Event clips fit;
+// a long manual recording continues in a temporary file next to the output.
+// Var so tests can shrink it.
+var transmuxRAMCap int64 = 64 << 20
+
+// transmuxMaxPayload is the most footage one MP4 can hold: pmp4 writes 32-bit
+// sizes and offsets, which would silently wrap around past 4 GiB. The margin
+// leaves room for the header. Var so tests can shrink it.
+var transmuxMaxPayload int64 = 4<<30 - 64<<20
+
+// payloadSpool stores sample payloads until the MP4 is written: in RAM up to
+// transmuxRAMCap, then in a temporary file.
+type payloadSpool struct {
+	dir  string // where the temporary file goes
+	ram  int64
+	f    *os.File
+	w    *bufio.Writer
+	size int64 // bytes written to f
+}
+
+// add stores p (not copied) and returns the function that reads it back, valid
+// after flush and until close.
+func (s *payloadSpool) add(p []byte) (func() ([]byte, error), error) {
+	if s.f == nil {
+		if s.ram+int64(len(p)) <= transmuxRAMCap {
+			s.ram += int64(len(p))
+			return func() ([]byte, error) { return p, nil }, nil
+		}
+		f, err := os.CreateTemp(s.dir, ".transmux-*.tmp")
+		if err != nil {
+			return nil, err
+		}
+		// Unlinked at once: a crash leaves nothing behind. close retries for
+		// network shares that refuse to remove an open file.
+		_ = os.Remove(f.Name())
+		s.f, s.w = f, bufio.NewWriterSize(f, 1<<20)
+	}
+	if _, err := s.w.Write(p); err != nil {
+		return nil, err
+	}
+	var f, off, n = s.f, s.size, len(p)
+	s.size += int64(n)
+	return func() ([]byte, error) {
+		var b = make([]byte, n)
+		_, err := f.ReadAt(b, off)
+		return b, err
+	}, nil
+}
+
+func (s *payloadSpool) flush() error {
+	if s.w == nil {
+		return nil
+	}
+	return s.w.Flush()
+}
+
+func (s *payloadSpool) close() {
+	if s.f != nil {
+		_ = s.f.Close()
+		_ = os.Remove(s.f.Name())
+	}
+}
+
 // transmuxTsSegmentsToMp4 reads H264 AUs from MPEG-TS segments and writes a single MP4 via pmp4.
 // Video-only, no audio (PCMA dropped). Uses 90000 timescale, fixed frame duration.
-// transmuxPayloadCap bounds transmux RAM: post-detection windows are short by
-// config, so hitting this means a runaway window — truncate, don't OOM.
-const transmuxPayloadCap = 512 << 20
-
-func transmuxTsSegmentsToMp4(chosen []string, out string) error {
+// It never truncates: when the footage does not fit (disk full, more than an MP4
+// can hold) or ctx is done, it fails and the caller keeps the TS.
+func transmuxTsSegmentsToMp4(ctx context.Context, chosen []string, out string) error {
 	type sample struct {
 		pts     int64
 		dts     int64
 		isIDR   bool
-		payload []byte // AVCC (the only retained copy; annexB AUs are dropped)
+		size    int
+		payload func() ([]byte, error) // AVCC
 	}
 	var samples []sample
 	var payloadBytes int64
-	var truncated bool
+	var spool = payloadSpool{dir: filepath.Dir(out)}
+	defer spool.close()
+	var failure error
 	var sps, pps []byte
 	// Collect all AUs from all segments in order
 	for _, p := range chosen {
@@ -1245,62 +1308,62 @@ func transmuxTsSegmentsToMp4(chosen []string, out string) error {
 			continue
 		}
 		r.OnDataH264(h264Track, func(pts int64, dts int64, au [][]byte) error {
-			// capture sps/pps from AU for MP4 header
+			var isIDR bool
+			var size int
 			for _, nalu := range au {
 				if len(nalu) == 0 {
 					continue
 				}
-				typ := h264.NALUType(nalu[0] & 0x1F)
-				if typ == h264.NALUTypeSPS {
+				switch h264.NALUType(nalu[0] & 0x1F) {
+				case h264.NALUTypeSPS: // SPS/PPS go in the MP4 header, not in the samples
 					sps = append([]byte(nil), nalu...)
-				} else if typ == h264.NALUTypePPS {
-					pps = append([]byte(nil), nalu...)
-				}
-			}
-			// check IDR
-			isIDR := false
-			for _, nalu := range au {
-				if len(nalu) == 0 {
 					continue
-				}
-				if h264.NALUType(nalu[0]&0x1F) == h264.NALUTypeIDR {
+				case h264.NALUTypePPS:
+					pps = append([]byte(nil), nalu...)
+					continue
+				case h264.NALUTypeIDR:
 					isIDR = true
-					break
 				}
+				size += 4 + len(nalu)
+			}
+			if size == 0 {
+				return nil
+			}
+			payloadBytes += int64(size)
+			if payloadBytes > transmuxMaxPayload {
+				failure = fmt.Errorf("recording too large for one MP4 file")
+				return failure
+			}
+			if failure = ctx.Err(); failure != nil {
+				return failure
 			}
 			// convert annexB AU to AVCC payload for MP4 (4-byte length prefix)
-			var avcc []byte
+			var avcc = make([]byte, 0, size)
 			for _, nalu := range au {
-				// skip SPS/PPS – they go in codec header, not samples (but keep IDR filtered AU)
-				t := h264.NALUType(nalu[0] & 0x1F)
-				if t == h264.NALUTypeSPS || t == h264.NALUTypePPS {
+				if len(nalu) == 0 {
+					continue
+				}
+				if t := h264.NALUType(nalu[0] & 0x1F); t == h264.NALUTypeSPS || t == h264.NALUTypePPS {
 					continue
 				}
 				avcc = append(avcc, byte(len(nalu)>>24), byte(len(nalu)>>16), byte(len(nalu)>>8), byte(len(nalu)))
 				avcc = append(avcc, nalu...)
 			}
-			if len(avcc) == 0 {
-				return nil
+			get, serr := spool.add(avcc)
+			if serr != nil {
+				failure = fmt.Errorf("temporary file: %w", serr)
+				return failure
 			}
-			if payloadBytes+int64(len(avcc)) > transmuxPayloadCap {
-				truncated = true
-				return nil
-			}
-			payloadBytes += int64(len(avcc))
-			samples = append(samples, sample{pts: pts, dts: dts, isIDR: isIDR, payload: avcc})
+			samples = append(samples, sample{pts: pts, dts: dts, isIDR: isIDR, size: size, payload: get})
 			return nil
 		})
-		// Read all packets
-		for {
-			err := r.Read()
-			if err != nil {
-				if errors.Is(err, io.EOF) {
-					break
-				}
-				break
-			}
+		// Read all packets (a segment still being written may end abruptly)
+		for r.Read() == nil {
 		}
 		f.Close()
+		if failure != nil {
+			return failure
+		}
 	}
 	if len(samples) == 0 {
 		return fmt.Errorf("no H264 samples found")
@@ -1308,8 +1371,8 @@ func transmuxTsSegmentsToMp4(chosen []string, out string) error {
 	if sps == nil || pps == nil {
 		return fmt.Errorf("missing SPS/PPS")
 	}
-	if truncated {
-		logIt(LWARN, "transmux truncated at payload cap", map[string]string{"out": out, "cap_mb": "512"})
+	if err := spool.flush(); err != nil {
+		return fmt.Errorf("temporary file: %w", err)
 	}
 	// Build pmp4 samples with durations derived from DTS diff
 	// Timescale 90000, assume 30fps fallback 3000 if no diff
@@ -1325,15 +1388,16 @@ func transmuxTsSegmentsToMp4(chosen []string, out string) error {
 				dur = 3000
 			}
 		}
-		ptsOffset := int32(s.pts - s.dts)
-		pl := s.payload // capture
 		pmp4Samples = append(pmp4Samples, &pmp4.Sample{
 			Duration:        dur,
-			PTSOffset:       ptsOffset,
+			PTSOffset:       int32(s.pts - s.dts),
 			IsNonSyncSample: !s.isIDR,
-			PayloadSize:     uint32(len(pl)),
+			PayloadSize:     uint32(s.size),
 			GetPayload: func() ([]byte, error) {
-				return pl, nil
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				return s.payload()
 			},
 		})
 	}
@@ -1350,6 +1414,10 @@ func transmuxTsSegmentsToMp4(chosen []string, out string) error {
 	}
 	return writePresentationAtomic(pres, out)
 }
+
+// eventCaptureCap bounds the RAM used by an event-mode capture, whose duration
+// is short by config: hitting it means a runaway window — truncate, don't OOM.
+const eventCaptureCap = 512 << 20
 
 // recordClipGo records the RTSP stream for `durSec` seconds directly to MP4 (event mode, no buffer).
 func recordClipGo(src string, durSec int, out string) error {
@@ -1465,14 +1533,14 @@ func recordClipGo(src string, durSec int, out string) error {
 				break
 			}
 		}
-		// Bound retained samples with the transmux payload cap: a runaway
-		// window truncates instead of OOMing (same budget as transmux). A
-		// running counter avoids re-walking every retained sample per packet.
+		// Bound retained samples: a runaway window truncates instead of
+		// OOMing. A running counter avoids re-walking every retained sample
+		// per packet.
 		var auBytes int64
 		for _, nalu := range au {
 			auBytes += int64(len(nalu) + 4)
 		}
-		if payloadBytes+auBytes > transmuxPayloadCap {
+		if payloadBytes+auBytes > eventCaptureCap {
 			mu.Unlock()
 			logIt(LWARN, "event capture truncated at payload cap", map[string]string{"cap_mb": "512"})
 			return
@@ -2996,9 +3064,53 @@ func pruneOnvifEvents(app *App, cutoff int64) int64 {
 	return n
 }
 
-func pruneOnce(app *App) {
+// Retention passes work in batches, so a huge backlog is never loaded in memory
+// at once, and stop after pruneMaxDuration: S3 deletes are sequential with 60s
+// timeouts each, and the disk guard and S3 retries wait for the pass to end.
+// startPruneLoop resumes an unfinished pass after pruneResumeDelay. Vars so
+// tests can shrink them.
+var pruneBatch = 500
+var pruneMaxDuration = 5 * time.Minute
+
+const pruneResumeDelay = time.Minute
+
+// pruneExpired deletes the rows returned by list (expired, unlocked, oldest
+// first) batch by batch until none is left. more reports that it ran out of time.
+func pruneExpired(app *App, deadline time.Time, list func(limit int) ([]Detection, error)) (removed int, more bool, err error) {
+	for {
+		batch, err := list(pruneBatch)
+		if err != nil {
+			return removed, false, err
+		}
+		var failed bool
+		for i := range batch {
+			if time.Now().After(deadline) {
+				return removed, true, nil
+			}
+			// Delete the DB rows first (detection + vision in one transaction):
+			// a crash then leaves orphan files (reclaimed next pass / visible
+			// on disk) instead of DB rows pointing at missing media.
+			if !pruneDeleteRow(app, batch[i].id) {
+				failed = true
+				continue
+			}
+			deleteDetectionFiles(app, &batch[i])
+			removed++
+		}
+		// A row that cannot be deleted would be listed again forever: leave it
+		// (and the rest) to the next daily pass.
+		if failed || len(batch) < pruneBatch {
+			return removed, false, nil
+		}
+	}
+}
+
+// pruneOnce runs one retention pass and reports whether it ran out of time
+// with expired recordings left.
+func pruneOnce(app *App) (more bool) {
 	pruneMtx.Lock()
 	defer pruneMtx.Unlock()
+	var deadline = time.Now().Add(pruneMaxDuration)
 	// Raw events have their own retention (default 30 days) so they cannot
 	// grow forever when recordings are kept forever.
 	var eventsCutoff int64
@@ -3013,7 +3125,7 @@ func pruneOnce(app *App) {
 		logIt(LINFO, "recordings prune skipped (retention_days <= 0 keeps everything)", nil)
 		// Per-type windows ("keep this type for N days") are independent of the
 		// global keep-forever switch and must still be honoured.
-		pruneByType(app)
+		more = pruneByType(app, deadline)
 		var evRemoved int64
 		if eventsCutoff > 0 {
 			evRemoved = pruneOnvifEvents(app, eventsCutoff)
@@ -3022,17 +3134,12 @@ func pruneOnce(app *App) {
 			logIt(LINFO, "onvif events pruned", map[string]string{"events_removed": strconv.FormatInt(evRemoved, 10), "events_retention_days": strconv.Itoa(app.cfg.Server.EventsRetentionDays)})
 		}
 		diskGuardPrune(app)
-		reconcileOrphans(app)
-		return
+		if !more {
+			reconcileOrphans(app)
+		}
+		return more
 	}
 	var cutoff = time.Now().Add(-time.Duration(app.cfg.Server.RetentionDays) * 24 * time.Hour).Unix()
-	// Query old rows directly (not the newest-first listing) so the prune pass is
-	// not capped by the 500-row limit and actually reaches aging detections.
-	// Bounded per pass: S3 deletes are sequential with 60s timeouts each, so
-	// an unbounded first pass would stall for hours. The daily loop (and the
-	// next boot pass) continues where this one stopped. The bound is applied
-	// in SQL so a huge backlog is never loaded into memory at once.
-	const maxPrunePerPass = 500
 	// Types with their own retention window are excluded from the global pass:
 	// pruneByType applies each window, whether it is shorter OR longer than
 	// retention_days. Without this, a person kept 30 days was deleted by the
@@ -3042,30 +3149,11 @@ func pruneOnce(app *App) {
 		perType = append(perType, t)
 	}
 	sort.Strings(perType)
-	var old []Detection
-	var err error
-	if len(perType) > 0 {
-		old, err = listOldDetectionsExcluding(app.db, cutoff, perType, maxPrunePerPass+1)
-	} else {
-		old, err = listOldDetections(app.db, cutoff, maxPrunePerPass+1)
-	}
+	removed, more, err := pruneExpired(app, deadline, func(limit int) ([]Detection, error) {
+		return listOldDetectionsExcluding(app.db, cutoff, perType, limit)
+	})
 	if err != nil {
 		logIt(LERR, "prune query failed", map[string]string{"error": err.Error()})
-		old = nil
-	}
-	if len(old) > maxPrunePerPass {
-		logIt(LWARN, "prune pass capped, remainder continues next pass", map[string]string{"capped": strconv.Itoa(maxPrunePerPass)})
-		old = old[:maxPrunePerPass]
-	}
-	for i := range old {
-		var d = old[i]
-		// Delete the DB rows first (detection + vision in one transaction):
-		// a crash then leaves orphan files (reclaimed next pass / visible
-		// on disk) instead of DB rows pointing at missing media.
-		if !pruneDeleteRow(app, d.id) {
-			continue
-		}
-		deleteDetectionFiles(app, &d)
 	}
 	// prune old raw ONVIF events as well (dedicated retention; 0 = keep forever)
 	var evRemoved int64
@@ -3073,54 +3161,46 @@ func pruneOnce(app *App) {
 		evRemoved = pruneOnvifEvents(app, eventsCutoff)
 	}
 	pruneEmptyDirs(app.cfg.Server.DataDir + "/detections")
-	logIt(LINFO, "prune pass complete", map[string]string{"retention_days": strconv.Itoa(app.cfg.Server.RetentionDays), "removed": strconv.Itoa(len(old)), "events_removed": strconv.FormatInt(evRemoved, 10)})
-	pruneByType(app)
+	logIt(LINFO, "prune pass complete", map[string]string{"retention_days": strconv.Itoa(app.cfg.Server.RetentionDays), "removed": strconv.Itoa(removed), "events_removed": strconv.FormatInt(evRemoved, 10)})
+	if pruneByType(app, deadline) {
+		more = true
+	}
 	diskGuardPrune(app)
-	reconcileOrphans(app)
+	if !more {
+		reconcileOrphans(app)
+	}
+	return more
 }
 
 // pruneByType enforces record.retention_by_type overrides: for each type with
 // a custom window, unlocked rows ended before now-window are deleted
-// (DB-first, bounded per type per pass). Types absent from the map follow the
-// global retention; the global pass explicitly excludes types present here so
-// a longer per-type window is not cut short by retention_days.
-func pruneByType(app *App) {
-	if len(app.cfg.Record.RetentionByType) == 0 {
-		return
-	}
+// until deadline; more reports that some are left. Types absent from the map
+// follow the global retention; the global pass explicitly excludes types present
+// here so a longer per-type window is not cut short by retention_days.
+func pruneByType(app *App, deadline time.Time) (more bool) {
 	var types []string
 	for t := range app.cfg.Record.RetentionByType {
 		types = append(types, t)
 	}
 	sort.Strings(types)
-	const maxPerTypePerPass = 200
 	for _, t := range types {
 		var days = app.cfg.Record.RetentionByType[t]
 		if days <= 0 {
 			continue
 		}
 		var cutoff = time.Now().Add(-time.Duration(days) * 24 * time.Hour).Unix()
-		cands, err := listOldDetectionsByType(app.db, cutoff, t, maxPerTypePerPass+1)
-		if err != nil || len(cands) == 0 {
-			continue
+		n, left, err := pruneExpired(app, deadline, func(limit int) ([]Detection, error) {
+			return listOldDetectionsByType(app.db, cutoff, t, limit)
+		})
+		if err != nil {
+			logIt(LERR, "prune query failed", map[string]string{"type": t, "error": err.Error()})
 		}
-		var n int
-		for i := range cands {
-			if i >= maxPerTypePerPass {
-				logIt(LWARN, "per-type prune capped, remainder continues next pass", map[string]string{"type": t, "capped": strconv.Itoa(maxPerTypePerPass)})
-				break
-			}
-			var d = cands[i]
-			if !pruneDeleteRow(app, d.id) {
-				continue
-			}
-			deleteDetectionFiles(app, &d)
-			n++
-		}
+		more = more || left
 		if n > 0 {
 			logIt(LINFO, "per-type prune pass complete", map[string]string{"type": t, "days": strconv.Itoa(days), "removed": strconv.Itoa(n)})
 		}
 	}
+	return more
 }
 
 // recordingsSizeBytes walks data_dir/detections and data_dir/manual (clips +
@@ -3340,7 +3420,8 @@ func diskGuardPrune(app *App) {
 	}
 }
 
-// startPruneLoop reruns retention pruning daily (plus the boot pass in main).
+// startPruneLoop runs retention pruning at boot, then daily, or again shortly
+// after a pass that ran out of time.
 // Without this, retention_days only takes effect on restart and disk grows
 // unbounded between restarts. The disk guard (max_disk_pct / min_free_gb /
 // max_size_gb) is
@@ -3351,16 +3432,21 @@ func diskGuardPrune(app *App) {
 // until someone presses the retry button.
 func startPruneLoop(app *App) {
 	go func() {
-		var daily = time.NewTicker(24 * time.Hour)
-		defer daily.Stop()
+		var retention = time.NewTimer(0)
+		defer retention.Stop()
 		var hourly = time.NewTicker(time.Hour)
 		defer hourly.Stop()
 		var guard = time.NewTicker(10 * time.Minute)
 		defer guard.Stop()
 		for {
 			select {
-			case <-daily.C:
-				pruneOnce(app)
+			case <-retention.C:
+				if pruneOnce(app) {
+					logIt(LINFO, "prune pass out of time, resuming shortly", map[string]string{"resume_in": pruneResumeDelay.String()})
+					retention.Reset(pruneResumeDelay)
+				} else {
+					retention.Reset(24 * time.Hour)
+				}
 			case <-guard.C:
 				pruneMtx.Lock()
 				diskGuardPrune(app)
